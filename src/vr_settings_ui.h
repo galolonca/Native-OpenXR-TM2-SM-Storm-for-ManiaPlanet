@@ -18,8 +18,8 @@
 
 class VRSettingsUI {
 public:
-    static constexpr uint32_t kWidth = 1024;
-    static constexpr uint32_t kHeight = 704;
+    static constexpr uint32_t kWidth = 1200;
+    static constexpr uint32_t kHeight = 760;
 
     static VRSettingsUI& Get();
 
@@ -36,15 +36,16 @@ public:
 
     void MarkDirty() { m_dirty.store(true, std::memory_order_release); }
 
-    // VR laser pointer interaction (u, v in [0..1] over panel quad)
+    // VR laser pointer interaction (u, v in [0..1] over panel quad) + optional right-stick scroll
     bool UpdateVRPointer(bool hitValid, float u, float v, bool triggerDown,
-                         bool& outHapticClick, bool& outHapticHover);
+                         bool& outHapticClick, bool& outHapticHover,
+                         float scrollStickY = 0.0f);
     void ClearVRPointer();
 
     // Fallback polling during keybind capture
     void PollKeyCaptureFallback();
 
-    // Render onto OpenXR swapchain RTV (1024x704 full target)
+    // Render onto OpenXR swapchain RTV (1200x760 full target)
     bool RenderToRTV(ID3D11RenderTargetView* targetRTV, uint32_t targetW, uint32_t targetH, bool targetIsSrgb);
 
     // Render centered translucent overlay onto backbuffer (VR desktop mirror & Flat desktop mode)
@@ -59,6 +60,10 @@ public:
         int action = 0;
         int param = 0;
         bool isButton = true;
+        const wchar_t* tipTitleRu = nullptr;
+        const wchar_t* tipTitleEn = nullptr;
+        const wchar_t* tipRu = nullptr;
+        const wchar_t* tipEn = nullptr;
     };
 
 private:
@@ -77,6 +82,7 @@ private:
                    bool targetIsSrgb, bool clearTargetBeforeDraw, float ptrU, float ptrV, bool ptrVisible);
 
     int HitTestLocked(int px, int py) const;
+    int HitTestTipLocked(int px, int py) const;
     void ExecuteWidgetActionLocked(int action, int param, bool& outNeedRecenter, int& outStartReposMode);
     void SetStatusLocked(const std::wstring& msg);
     bool CompleteKeyCaptureLocked(int vk, uint8_t mods);
@@ -91,8 +97,13 @@ private:
     std::atomic<bool> m_dirty{ true };
 
     mutable std::mutex m_uiMutex;
-    int m_activeTab = 0; // 0=Camera, 1=Wheel&FFB, 2=RaceHUD, 3=Display, 4=[EXP], 5=Keybinds, 6=Controllers
+    int m_page = 0;              // Unified sidebar SettingsPage index (0 = Quick Start)
+    int m_scrollY = 0;
+    int m_maxScrollY = 0;
+    ULONGLONG m_lastScrollQpcMs = 0;
+    int m_lastAutoGameMode = -1; // -1=none, 0=TM, 1=SM
     int m_hoverWidgetId = -1;
+    int m_hoverTipWidgetId = -1;
     int m_pressedWidgetId = -1;
     std::vector<Widget> m_widgets;
     std::wstring m_statusMsg;
@@ -148,5 +159,6 @@ private:
     HFONT m_fontTitle = nullptr;
     HFONT m_fontTab = nullptr;
     HFONT m_fontRow = nullptr;
+    HFONT m_fontSection = nullptr;
     HFONT m_fontSmall = nullptr;
 };

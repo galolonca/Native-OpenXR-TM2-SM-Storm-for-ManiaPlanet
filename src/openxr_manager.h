@@ -35,6 +35,17 @@ struct OpenXRSwapchain {
     std::vector<ID3D11RenderTargetView*> rtvs;
 };
 
+struct OpenXRDepthSwapchain {
+    XrSwapchain handle = XR_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    std::vector<XrSwapchainImageD3D11KHR> images;
+    std::vector<ID3D11DepthStencilView*> dsvs;
+};
+
+struct VRPerfMetrics;
+
 struct EditorPanelLayout {
     bool visible = false;
     bool useSlateBacking = false;
@@ -72,6 +83,9 @@ public:
 
     bool IsInitialized() const { return m_initialized.load(std::memory_order_relaxed); }
     bool IsStereoOverrideActive() const { return m_stereoOverrideActive.load(std::memory_order_relaxed); }
+    bool IsDepthLayerSupported() const {
+        return m_extCompositionLayerDepth && m_depthSwapchainFormat != DXGI_FORMAT_UNKNOWN && m_depthRuntimeOk;
+    }
 
     // Called from Hooked_BeginCamRender on ManiaPlanet's render thread
     void NotifyWorldRendered();
@@ -79,6 +93,14 @@ public:
     bool GetEyeRenderData(uint32_t& outEyeIdx, XrPosef& outPose, XrFovf& outFov,
                           XrVector3f& outHeadPos, XrVector3f& outRecenterPos, float& outRecenterYaw);
     void NotifyEyeRendered(uint32_t eyeIdx);
+    bool ShouldUseDualEyeThisFrame() const;
+    void BeginDualEyeFrame();
+    bool WasDualEyeLeftWorldRendered() const;
+    bool IsDualEyeLeftCaptured() const;
+    bool CaptureDualEyeLeftFromBackBuffer();
+    bool FinishDualEyeLeftPass();
+    bool ShouldRenderRearMirrorThisFrame();
+    bool CaptureRearMirrorFromBackBuffer();
 
     // Called from Hooked_RenderOverlaysInner and Hooked_OMSetBlendState
     bool ShouldSeparateUI() const;
@@ -96,8 +118,56 @@ public:
     void NotifyFullscreenBlocked();
     void RecenterAll();
 
+    struct ShootManiaVRInput {
+        bool active = false;
+        bool allowHmdPose = false;
+        bool hasRightAimPose = false;
+        bool hasLeftHandPose = false;
+        float hmdYawRad = 0.0f;
+        float hmdPitchRad = 0.0f;
+        float rightHandYawRad = 0.0f;
+        float rightHandPitchRad = 0.0f;
+        float leftHandYawRad = 0.0f;
+        float moveStickX = 0.0f;
+        float moveStickY = 0.0f;
+        bool btnFire = false;
+        bool btnAction = false;
+        bool btnJump = false;
+        bool btnSlot1 = false;
+        bool btnSlot2 = false;
+        bool btnSlot3 = false;
+        bool btnSlot4 = false;
+
+        // Full 6DoF poses in OpenXR m_localSpace + recenter frame for driving original CSceneCharVis skeleton
+        bool hasLeftGripPose = false;
+        bool hasRightGripPose = false;
+        XrPosef hmdPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrPosef leftHandPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrPosef rightAimPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrPosef rightGripPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrVector3f recenterPosLocal{ 0.0f, 0.0f, 0.0f };
+        float recenterYawRad = 0.0f;
+    };
+
+    struct ShootManiaBodyPoses {
+        bool valid = false;
+        bool hasHmd = false;
+        bool hasLeftHand = false;
+        bool hasRightHand = false;
+        XrPosef hmdPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrPosef leftAimPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrPosef rightAimPoseLocal{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f} };
+        XrVector3f recenterPosLocal{ 0.0f, 0.0f, 0.0f };
+        float recenterYawRad = 0.0f;
+    };
+
     // Called from XInputHook for VR controller driving & haptic rumble
     void GetControllerInput(VRControllerInput& outInput);
+    void GetShootManiaVRInput(ShootManiaVRInput& outInput);
+    bool GetShootManiaBodyPoses(ShootManiaBodyPoses& outPoses);
+    float PeekShootManiaTurnDelta();
+    float ConsumeShootManiaTurnDelta();
+    bool ConsumeShootManiaRecenterFlag();
     void SetGameVibration(float left, float right);
     void NotifyNonVrDriveInput();
     void StartRepositionMode(int mode); // 1..HUD_PANEL_COUNT = Race HUD panel (mode-1), REPOS_MODE_WHEEL = Air Wheel
@@ -125,40 +195,69 @@ private:
     bool InitBlitResources();
     void ReleaseBlitResources();
     void ReleaseCopyTexture();
+    void ReleaseDualLeftTexture();
+    void ReleaseUpscaleTexture();
+    void ReleaseDepthResources();
+    void ReleaseRearMirrorTexture();
     void ReleaseMirrorTexture();
     void ReleaseOverlayTextures();
     void ReleaseUIBlendCache();
 
     bool EnsureCopyTexture(const D3D11_TEXTURE2D_DESC& bbDesc);
+    bool EnsureDualLeftTexture(const D3D11_TEXTURE2D_DESC& bbDesc);
+    bool EnsureUpscaleTexture(uint32_t width, uint32_t height, DXGI_FORMAT format);
+    bool EnsureDepthCopyTexture(uint32_t width, uint32_t height, uint32_t sampleCount, DXGI_FORMAT srcFmt);
+    bool EnsureDualLeftDepthTexture(uint32_t width, uint32_t height);
+    bool EnsureRearMirrorTexture();
     bool EnsureMirrorTexture(const D3D11_TEXTURE2D_DESC& bbDesc, DXGI_FORMAT rtvFmt);
     bool EnsureOverlayTextures(const D3D11_TEXTURE2D_DESC& bbDesc, DXGI_FORMAT rtvFmt);
     bool EnsureSwapchain(OpenXRSwapchain& sc, uint32_t width, uint32_t height, DXGI_FORMAT format);
     void DestroySwapchain(OpenXRSwapchain& sc);
+    bool EnsureDepthSwapchain(OpenXRDepthSwapchain& sc, uint32_t width, uint32_t height, DXGI_FORMAT format);
+    void DestroyDepthSwapchain(OpenXRDepthSwapchain& sc);
     void DestroyAllSwapchains();
+
+    void ComputeEyeSwapchainSize(uint32_t bbW, uint32_t bbH, int upscalerMode, uint32_t& outW, uint32_t& outH) const;
+    bool ResolveSceneDepthToRTV(ID3D11RenderTargetView* dstRtv, uint32_t dstW, uint32_t dstH, float& outNearZ, float& outFarZ);
+    bool BlitDepthSRVToDepthSwapchain(OpenXRDepthSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
+                                      uint32_t srcW, uint32_t srcH, bool isMsaa, bool invertZ);
+    bool CaptureLiveSceneDepthToSwapchain(OpenXRDepthSwapchain& sc, float& outNearZ, float& outFarZ);
 
     bool BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
                             float uMin, float vMin, float uSize, float vSize,
                             float vigStrength = 0.0f, float vigInner = 0.55f, float vigOuter = 1.25f,
-                            float casStrength = 0.0f, uint32_t srcW = 0, uint32_t srcH = 0);
+                            float casStrength = 0.0f, uint32_t srcW = 0, uint32_t srcH = 0,
+                            float fadeBlack = 0.0f, int upscalerMode = VR_UPSCALE_OFF_CAS);
+    bool BlitRearMirrorToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
+                                   bool repositioning, float fadeBlack = 0.0f);
     bool BlitToSwapchain(OpenXRSwapchain& sc, ID3D11Texture2D* gameBackBuffer,
                          float uMin, float vMin, float uSize, float vSize,
                          float vigStrength = 0.0f, float vigInner = 0.55f, float vigOuter = 1.25f,
-                         float casStrength = 0.0f);
+                         float casStrength = 0.0f, float fadeBlack = 0.0f);
     void RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDesktopMirrorMode mode, float zoom);
     bool BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* uiSRV,
                                uint32_t texW, uint32_t texH,
                                float cursorU, float cursorV, bool cursorVisible,
                                bool isOpaqueMode, bool isLaser = false,
                                float uMin = 0.0f, float vMin = 0.0f, float uSize = 1.0f, float vSize = 1.0f,
-                               bool slateBacking = false, bool deskGrabBar = false, bool isDragging = false);
+                               bool slateBacking = false, bool deskGrabBar = false, bool isDragging = false,
+                               float fadeBlack = 0.0f);
     void CompositeWorldAndUIToRTV(ID3D11RenderTargetView* targetRTV, uint32_t width, uint32_t height);
     void BlitSRVToRTV(ID3D11RenderTargetView* targetRTV, ID3D11ShaderResourceView* srcSRV, uint32_t width, uint32_t height);
+
+    bool EnsureGpuPerfQueries();
+    void ReleaseGpuPerfQueries();
+    void BeginGpuFrameTiming();
+    void EndAndPollGpuFrameTiming();
+    void UpdatePerfTimingsOnSubmit();
+    VRPerfMetrics BuildPerfMetrics(const VRConfig& cfg) const;
+    bool BuildPerfMonitorQuadLayer(const VRPerfMetrics& perf, bool ru, XrCompositionLayerQuad& outLayer);
 
     void QueryCursorState(bool inRace, float& outU, float& outV, bool& outVisible);
 
     bool InitActions();
     void DestroyActions();
-    void UpdateControllers(bool inRace, bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH);
+    void UpdateControllers(bool inRace, bool inShootMania, bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH);
     void UpdateEditorControls(EditorKind kind, bool hasModalMenus, bool quadInteractive,
                               const XrPosef& quadPose, float quadW, float quadH,
                               bool gripL, bool gripR, float trigL, float trigR,
@@ -169,7 +268,8 @@ private:
                               bool deferBtnMenuToRelease, bool btnMenuConsumedByMenu);
     void UpdateLaserPointer(bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH, float trigL, float trigR);
     bool RenderControllerOverlayLayer(const XrView views[2], XrCompositionLayerProjection& outLayer,
-                                      XrCompositionLayerProjectionView outProjViews[2]);
+                                      XrCompositionLayerProjectionView outProjViews[2],
+                                      bool hideCtrlShells = false);
     void ComputeMenuQuadGeometry(float fallbackW, float fallbackH, XrPosef& outPose, float& outW, float& outH);
     void ComputeEditorQuadGeometry(float fallbackW, float fallbackH, XrPosef& outPose, float& outW, float& outH);
     EditorPanelLayout ComputeEditorPanelLayout(EditorKind kind, bool hasModalMenus, float fallbackW, float fallbackH);
@@ -178,9 +278,9 @@ private:
     void EnsureBorderlessWindowFit(HWND hwnd);
     void ReleaseLaserMouseIfHeld();
     void ReleaseAllEditorInputs();
-    void TriggerHapticPulse(int hand, float amplitude, int durationMs);
-    void TriggerDelayedHapticCue(int hand, ULONGLONG delayMs, float amplitude, int durationMs);
-    void FlushHaptics(bool inRace);
+    void TriggerHapticPulse(int hand, float amplitude, int durationMs, float freqHz = 0.0f);
+    void TriggerDelayedHapticCue(int hand, ULONGLONG delayMs, float amplitude, int durationMs, float freqHz = 0.0f);
+    void FlushHaptics(bool inRace, bool inShootMania);
     void RefreshDetectedControllerProfile();
 
     bool BeginNextXRFrame();
@@ -189,16 +289,21 @@ private:
     void ResetOpenXRResources(bool unloadRuntime);
     void RecenterQuadUnlocked(const XrVector3f& headPos, const XrQuaternionf& headQuat);
     void AnchorSettingsQuadToHead();
-    void UpdateSettingsMenuVRPointer(float trigL, float trigR);
+    void UpdateSettingsMenuVRPointer(float trigL, float trigR, float scrollStickY = 0.0f);
     void PollHotkeys();
     void PollNonVrDriveInputs(bool inRace, bool settingsOpen);
     bool IsVrDrivingActive(ULONGLONG now) const;
     void UpdateAirSteeringWheel(float dt, bool gripL, bool gripR, float stickLX, float stickDeadzone,
                                 const VRConfig& cfg, const VehicleTelemetry& tel, float& outSteerX);
-    void UpdateRepositionControls(bool inRace, bool gripL, bool gripR, float trigL, float trigR,
+    void UpdateRepositionControls(bool inRace, bool inShootMania, bool gripL, bool gripR, float trigL, float trigR,
                                   float stickRY, bool btnX, bool btnB, bool btnMenu);
+    void UpdateTabletopReplayControls(bool gripL, bool gripR, float stickLX, float stickLY,
+                                      float stickRX, float stickRY, bool btnX, bool btnB, float deadzone);
     XrPosef ComputeHudPanelPose(const VRConfig& cfg, int panelIdx) const;
+    bool GetSmHudAnchorFrame(int anchorMode, XrPosef& outFrame, bool& outIsViewSpace) const;
+    XrPosef ComputeSmHudPanelPose(const VRConfig& cfg, int panelIdx, bool forceLocalSpace, bool& outUseViewSpace) const;
     XrPosef ComputeAirWheelPose(const VRConfig& cfg) const;
+    XrPosef ComputeMirrorPose(const VRConfig& cfg) const;
 
     HMODULE m_runtimeModule = nullptr;
     PFN_xrGetInstanceProcAddr m_pfnGetInstanceProcAddr = nullptr;
@@ -257,6 +362,10 @@ private:
     bool m_extHpReverb = false;
     bool m_extFbTouchPro = false;
     bool m_extMetaTouchPlus = false;
+    bool m_extCompositionLayerDepth = false;
+    bool m_depthRuntimeOk = true;
+    bool m_loggedFirstDepthSubmit = false;
+    DXGI_FORMAT m_depthSwapchainFormat = DXGI_FORMAT_UNKNOWN;
     char m_systemName[256] = {};
     char m_xrProfileStr[128] = {};
     int  m_detectedCtrlProfile = VR_CTRL_PROF_OCULUS_TOUCH;
@@ -292,9 +401,18 @@ private:
     ID3D11PixelShader* m_psUiBlit = nullptr;
     ID3D11PixelShader* m_psComposite = nullptr;
     ID3D11PixelShader* m_psMirror = nullptr;
+    ID3D11PixelShader* m_psRearMirror = nullptr;
+    ID3D11PixelShader* m_psFsrEasu = nullptr;
+    ID3D11PixelShader* m_psFsrRcas = nullptr;
+    ID3D11PixelShader* m_psNis = nullptr;
+    ID3D11PixelShader* m_psDepthToRtv = nullptr;
+    ID3D11PixelShader* m_psDepthToRtvMsaa = nullptr;
+    ID3D11PixelShader* m_psDepthToDsv = nullptr;
+    ID3D11PixelShader* m_psDepthToDsvMsaa = nullptr;
     ID3D11SamplerState* m_sampler = nullptr;
     ID3D11RasterizerState* m_rsState = nullptr;
     ID3D11DepthStencilState* m_dsState = nullptr;
+    ID3D11DepthStencilState* m_dsDepthWriteState = nullptr;
     ID3D11BlendState* m_blendState = nullptr;
     ID3D11Buffer* m_cbParams = nullptr;
     ID3D11Buffer* m_cbUiParams = nullptr;
@@ -347,10 +465,13 @@ private:
     // Swapchains
     DXGI_FORMAT m_swapchainFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     OpenXRSwapchain m_eyeSwapchains[2];
+    OpenXRDepthSwapchain m_depthSwapchains[2];
     OpenXRSwapchain m_ctrlEyeSwapchains[2];
     OpenXRSwapchain m_quadSwapchain;
     OpenXRSwapchain m_settingsSwapchain;
     OpenXRSwapchain m_overlaySwapchain;
+    OpenXRSwapchain m_perfSwapchain;
+    OpenXRSwapchain m_rearMirrorSwapchain;
     OpenXRSwapchain m_hudSwapchains[HUD_PANEL_COUNT];
     VRControllerRenderer m_ctrlRenderer;
 
@@ -383,9 +504,60 @@ private:
     // AER frame state
     bool m_frameActive = false;
     bool m_aerCaptured[2] = { false, false };
+    bool m_aerDepthCaptured[2] = { false, false };
+    float m_aerDepthNearZ[2] = { 0.03f, 0.03f };
+    float m_aerDepthFarZ[2] = { 50000.0f, 50000.0f };
     XrView m_aerViews[2] = {};
     int m_aerStaleCount = 0;
     bool m_aerHadUI = false;
+
+    // Simultaneous Dual-Eye frame state + Stage 3 Upscaler & Depth cache
+    ID3D11Texture2D* m_dualLeftTex = nullptr;
+    ID3D11ShaderResourceView* m_dualLeftSRV = nullptr;
+    uint32_t m_dualLeftW = 0;
+    uint32_t m_dualLeftH = 0;
+    DXGI_FORMAT m_dualLeftSrcFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT m_dualLeftSrvFmt = DXGI_FORMAT_UNKNOWN;
+    XrView m_dualLeftView{};
+
+    ID3D11Texture2D* m_upscaleTex = nullptr;
+    ID3D11RenderTargetView* m_upscaleRTV = nullptr;
+    ID3D11ShaderResourceView* m_upscaleSRV = nullptr;
+    uint32_t m_upscaleW = 0;
+    uint32_t m_upscaleH = 0;
+    DXGI_FORMAT m_upscaleFmt = DXGI_FORMAT_UNKNOWN;
+
+    ID3D11Texture2D* m_depthCopyTex = nullptr;
+    ID3D11ShaderResourceView* m_depthCopySRV = nullptr;
+    uint32_t m_depthCopyW = 0;
+    uint32_t m_depthCopyH = 0;
+    uint32_t m_depthCopySamples = 1;
+    DXGI_FORMAT m_depthCopySrcFmt = DXGI_FORMAT_UNKNOWN;
+
+    ID3D11Texture2D* m_dualLeftDepthTex = nullptr;
+    ID3D11RenderTargetView* m_dualLeftDepthRTV = nullptr;
+    ID3D11ShaderResourceView* m_dualLeftDepthSRV = nullptr;
+    uint32_t m_dualLeftDepthW = 0;
+    uint32_t m_dualLeftDepthH = 0;
+    float m_dualLeftDepthNearZ = 0.03f;
+    float m_dualLeftDepthFarZ = 50000.0f;
+    std::atomic<bool> m_dualLeftDepthValid{ false };
+    std::atomic<bool> m_frameActiveAtomic{ false };
+    std::atomic<bool> m_xrShouldRender{ false };
+    std::atomic<bool> m_dualLeftWorldRendered{ false };
+    std::atomic<bool> m_dualLeftCaptured{ false };
+    bool m_loggedFirstDualEye = false;
+    int m_lastLoggedStereoMethod = -1;
+
+    // Virtual 3D Rearview Mirror state ([EXP])
+    static constexpr uint32_t kRearMirrorW = 512u;
+    static constexpr uint32_t kRearMirrorH = 192u;
+    ID3D11Texture2D* m_rearMirrorTex = nullptr;
+    ID3D11RenderTargetView* m_rearMirrorRTV = nullptr;
+    ID3D11ShaderResourceView* m_rearMirrorSRV = nullptr;
+    DXGI_FORMAT m_rearMirrorFmt = DXGI_FORMAT_UNKNOWN;
+    std::atomic<bool> m_rearMirrorHasFrame{ false };
+    std::atomic<uint32_t> m_rearMirrorFrameCounter{ 0 };
 
     // UI separation / 3D world presence per frame
     std::atomic<bool> m_worldRenderedThisFrame{ false };
@@ -416,6 +588,7 @@ private:
     bool m_loggedWindowClientRect = false;
     uint32_t m_modePollCounter = 0;
     bool m_prevInRaceForProfile = false;
+    uint32_t m_lastCarModelVersion = 0;
 
     // Controller, UI laser & haptics state
     std::mutex m_ctrlMutex;
@@ -433,6 +606,7 @@ private:
     bool m_btnMenuConsumedByMenu = false;
     ULONGLONG m_tapBtnMenuPulseUntilMs = 0;
     int m_lastLoggedRaceUiSuppress = -1;
+    int m_lastLoggedSmUiSuppress = -1;
     bool m_settingsTriggerLatch[2] = { false, false };
     bool m_settingsQuadValid = false;
     XrPosef m_settingsQuadPose{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.25f} };
@@ -472,6 +646,17 @@ private:
     XrQuaternionf m_editorDeskDragRelOri{ 0.0f, 0.0f, 0.0f, 1.0f };
     bool m_editorWasActive = false;
     EditorKind m_prevEditorKind = EDITOR_NONE;
+    bool m_editorTriggerLatch[2] = { false, false };
+    bool m_laserTriggerLatch[2] = { false, false };
+    bool m_editorBtnLatchA = false;
+    bool m_editorBtnLatchB = false;
+    bool m_editorBtnLatchX = false;
+    bool m_editorBtnLatchY = false;
+    bool m_editorBtnLatchMenu = false;
+    bool m_editorBtnLatchL3 = false;
+    bool m_editorBtnLatchR3 = false;
+    bool m_prevEditorForceFullUi = false;
+    ULONGLONG m_editorClickBlockUntilMs = 0;
     bool m_prevEditorBtnA = false;
     bool m_prevEditorBtnB = false;
     bool m_prevEditorBtnX = false;
@@ -505,12 +690,19 @@ private:
     bool m_prevHapticActive[2] = { false, false };
     ULONGLONG m_pulseEndMs[2] = { 0, 0 };
     float m_pulseAmp[2] = { 0.0f, 0.0f };
+    float m_pulseFreq[2] = { 0.0f, 0.0f };
     ULONGLONG m_cue2StartMs[2] = { 0, 0 };
     ULONGLONG m_cue2EndMs[2] = { 0, 0 };
     float m_cue2Amp[2] = { 0.0f, 0.0f };
+    float m_cue2Freq[2] = { 0.0f, 0.0f };
     int m_prevCueCountdownSec = -1;
     ULONGLONG m_prevCueCpCrossMs = 0;
     int m_prevCueRaceState = -1;
+    uint32_t m_smPrevShotSeq = 0;
+    uint32_t m_smPrevHitTakenSeq = 0;
+    uint32_t m_smPrevHitInflictedSeq = 0;
+    uint32_t m_smPrevElimSeq = 0;
+    bool m_smHapticsSeqInited = false;
 
     // Active driving device detection (VR vs Keyboard / Wheel / Gamepad)
     std::atomic<uint64_t> m_lastVrDriveMs{ 0 };
@@ -526,12 +718,24 @@ private:
     float m_airWheelAngleRad = 0.0f;
     float m_airWheelPrevPairAngle = 0.0f;
     float m_airWheelPrevHandAngle[2] = { 0.0f, 0.0f };
+    float m_airWheelHandRimAngle[2] = { 3.14159265f, 0.0f };
     int m_airWheelPrevGrabCount = 0;
     ULONGLONG m_lastWheelUpdateMs = 0;
+
+    // Tabletop Replay Diorama hand interaction state ([EXP])
+    bool m_prevTabletopGrip[2] = { false, false };
+    XrVector3f m_prevTabletopGripPos[2] = {};
+    bool m_prevTabletopPinch = false;
+    float m_prevTabletopPinchDist = 0.0f;
+    float m_prevTabletopPinchYaw = 0.0f;
+    bool m_prevTabletopBtnX = false;
+    bool m_prevTabletopBtnB = false;
+    ULONGLONG m_lastTabletopMs = 0;
 
     // Hand Grab-to-Place Repositioning (1..HUD_PANEL_COUNT = Race HUD panels, REPOS_MODE_WHEEL = Air Wheel)
     std::atomic<int> m_repositionMode{ 0 };
     bool m_reposDragging = false;
+    bool m_reposDirty = false;
     int m_reposDragHand = 1;
     XrPosef m_reposLivePose{ {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -0.2f, -0.6f} };
     XrVector3f m_reposDragRelPos{};
@@ -543,11 +747,54 @@ private:
     bool m_prevReposBtnMenu = false;
     ULONGLONG m_lastReposUpdateMs = 0;
 
-    // Perf FPS counter & Comfort Vignette
+    // Perf FPS / CPU / GPU monitor, Comfort Vignette & Smooth Fade-to-Black
+    static constexpr int kGpuQueryRing = 4;
+    std::atomic<bool> m_perfStatsActive{ false };
+    ID3D11Query* m_gpuDisjointQ[kGpuQueryRing] = {};
+    ID3D11Query* m_gpuStartQ[kGpuQueryRing] = {};
+    ID3D11Query* m_gpuEndQ[kGpuQueryRing] = {};
+    bool m_gpuQueryIssued[kGpuQueryRing] = {};
+    int  m_gpuQueryWriteIdx = 0;
+    int  m_gpuActiveSlot = -1;
+    bool m_gpuQueriesFailed = false;
+
     LARGE_INTEGER m_perfLastFrameQpc{};
+    LARGE_INTEGER m_perfAfterSubmitQpc{};
+    LARGE_INTEGER m_perfFrameWorkStartQpc{};
+    int64_t m_perfPreWaitCpuTicks = 0;
     float m_smoothedFps = 0.0f;
     float m_smoothedFrameMs = 0.0f;
+    float m_smoothedCpuMs = 0.0f;
+    float m_smoothedGpuMs = 0.0f;
+    bool  m_gpuMsValid = false;
+    float m_targetFrameMs = 11.11f;
+    int   m_reprojStreak = 0;
+    bool  m_isReprojecting = false;
+
     float m_vignetteAmount = 0.0f;
+    float m_fadeAmount = 0.0f;
+    ULONGLONG m_fadeHoldUntilMs = 0;
+    LARGE_INTEGER m_fadeLastQpc{};
+    int   m_prevFadeMode = -1;
+    bool  m_prevFadeInRace = false;
+    bool  m_prevFadeHudValid = false;
+    int32_t m_prevFadeRespawns = 0;
+    int32_t m_prevFadeRaceState = -1;
+    bool  m_prevFadeCamValid = false;
+    float m_prevFadeCamPos[3] = { 0.0f, 0.0f, 0.0f };
+
+    // ShootMania VR state
+    mutable std::mutex m_smMutex;
+    ShootManiaVRInput m_smInput{};
+    ShootManiaBodyPoses m_smBodyPoses{};
+    float m_smPendingTurnDeltaYaw = 0.0f;
+    bool m_smRecenterRequested = false;
+    bool m_smSnapTurnLatch = false;
+    ULONGLONG m_smLastTurnQpc = 0;
+    ULONGLONG m_smLastFireHapticMs = 0;
+    bool m_prevInSmForProfile = false;
+    bool m_smUiQuadAnchored = false;
+    XrPosef m_smUiQuadPose{};
 
     std::atomic<bool> m_initialized{ false };
     std::atomic<bool> m_stereoOverrideActive{ false };

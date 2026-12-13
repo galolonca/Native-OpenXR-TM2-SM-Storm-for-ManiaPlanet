@@ -41,7 +41,7 @@ Texture2D srcTex : register(t0);
 SamplerState linSamp : register(s0);
 cbuffer Params : register(b0) {
     float4 uvRect;    // (uMin, vMin, uSize, vSize)
-    float4 vigParams; // (strength, innerRadius, outerRadius, unused)
+    float4 vigParams; // (strength, innerRadius, outerRadius, fadeBlack)
     float4 texelInfo; // (1/srcW, 1/srcH, casStrength, unused)
 };
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -67,7 +67,322 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float v = smoothstep(vigParams.y, vigParams.z, dist) * vigParams.x;
         c.rgb *= saturate(1.0f - v);
     }
+    if (vigParams.w > 0.001f) {
+        c.rgb *= saturate(1.0f - vigParams.w);
+    }
     return float4(c.rgb, 1.0f);
+}
+)";
+
+const char* g_fsrEasuPS = R"(
+Texture2D srcTex : register(t0);
+cbuffer Params : register(b0) {
+    float4 uvRect;    // (uMin, vMin, uSize, vSize)
+    float4 vigParams; // unused in EASU pass
+    float4 texelInfo; // (1/srcW, 1/srcH, casStrength, unused)
+    float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
+};
+
+float FsrLuma(float3 c) {
+    return c.r * 0.25f + c.g * 0.50f + c.b * 0.25f;
+}
+
+float3 LoadSrcClamped(int2 coord, int2 maxCoord) {
+    int2 c = clamp(coord, int2(0, 0), maxCoord);
+    return srcTex.Load(int3(c, 0)).rgb;
+}
+
+void FsrEasuSet(inout float2 dir, inout float len, float2 pp,
+                bool biS, bool biT, bool biU, bool biV,
+                float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0f;
+    if (biS) w = (1.0f - pp.x) * (1.0f - pp.y);
+    if (biT) w =         pp.x  * (1.0f - pp.y);
+    if (biU) w = (1.0f - pp.x) *         pp.y;
+    if (biV) w =         pp.x  *         pp.y;
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = (lenX > 1e-5f) ? saturate(abs(dirX) / lenX) : 0.0f;
+    len += lenX * lenX * w;
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = (lenY > 1e-5f) ? saturate(abs(dirY) / lenY) : 0.0f;
+    len += lenY * lenY * w;
+}
+
+void FsrEasuTap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len2,
+                float lob, float clp, float3 c) {
+    float2 v = float2(dot(off, dir), dot(off, float2(-dir.y, dir.x)));
+    v *= len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4f * d2 - 1.0f;
+    float wA = lob * d2 - 1.0f;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0f / 16.0f) * wB - (25.0f / 16.0f - 1.0f);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 srcSz = max(sizeInfo.xy, float2(2.0f, 2.0f));
+    int2 maxCoord = int2(srcSz) - int2(1, 1);
+    float2 sampleUV = uvRect.xy + uv * uvRect.zw;
+    float2 pp = sampleUV * srcSz - float2(0.5f, 0.5f);
+    float2 fp = floor(pp);
+    float2 sub = pp - fp;
+    int2 ip = int2(fp);
+
+    float3 b = LoadSrcClamped(ip + int2( 0, -1), maxCoord);
+    float3 c = LoadSrcClamped(ip + int2( 1, -1), maxCoord);
+    float3 e = LoadSrcClamped(ip + int2(-1,  0), maxCoord);
+    float3 f = LoadSrcClamped(ip + int2( 0,  0), maxCoord);
+    float3 g = LoadSrcClamped(ip + int2( 1,  0), maxCoord);
+    float3 h = LoadSrcClamped(ip + int2( 2,  0), maxCoord);
+    float3 i = LoadSrcClamped(ip + int2(-1,  1), maxCoord);
+    float3 j = LoadSrcClamped(ip + int2( 0,  1), maxCoord);
+    float3 k = LoadSrcClamped(ip + int2( 1,  1), maxCoord);
+    float3 l = LoadSrcClamped(ip + int2( 2,  1), maxCoord);
+    float3 n = LoadSrcClamped(ip + int2( 0,  2), maxCoord);
+    float3 o = LoadSrcClamped(ip + int2( 1,  2), maxCoord);
+
+    float bL = FsrLuma(b), cL = FsrLuma(c);
+    float eL = FsrLuma(e), fL = FsrLuma(f), gL = FsrLuma(g), hL = FsrLuma(h);
+    float iL = FsrLuma(i), jL = FsrLuma(j), kL = FsrLuma(k), lL = FsrLuma(l);
+    float nL = FsrLuma(n), oL = FsrLuma(o);
+
+    float2 dir = float2(0.0f, 0.0f);
+    float len = 0.0f;
+    FsrEasuSet(dir, len, sub, true,  false, false, false, bL, eL, fL, gL, jL);
+    FsrEasuSet(dir, len, sub, false, true,  false, false, cL, fL, gL, hL, kL);
+    FsrEasuSet(dir, len, sub, false, false, true,  false, fL, iL, jL, kL, nL);
+    FsrEasuSet(dir, len, sub, false, false, false, true,  gL, jL, kL, lL, oL);
+
+    float2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = (dirR < 1e-5f);
+    dirR = zro ? 1.0f : rsqrt(dirR);
+    dir = zro ? float2(1.0f, 0.0f) : (dir * dirR);
+
+    len = len * 0.5f;
+    len *= len;
+    float stretch = 1.0f / max(max(abs(dir.x), abs(dir.y)), 1e-4f);
+    float2 len2 = float2(1.0f + (stretch - 1.0f) * len, 1.0f - 0.5f * len);
+    float lob = 0.5f + ((1.0f / 4.0f - 0.04f) - 0.5f) * len;
+    float clp = 1.0f / max(lob, 0.05f);
+
+    float3 min4 = min(min(f, g), min(j, k));
+    float3 max4 = max(max(f, g), max(j, k));
+    float3 aC = float3(0.0f, 0.0f, 0.0f);
+    float aW = 0.0f;
+
+    FsrEasuTap(aC, aW, float2( 0.0f, -1.0f) - sub, dir, len2, lob, clp, b);
+    FsrEasuTap(aC, aW, float2( 1.0f, -1.0f) - sub, dir, len2, lob, clp, c);
+    FsrEasuTap(aC, aW, float2(-1.0f,  0.0f) - sub, dir, len2, lob, clp, e);
+    FsrEasuTap(aC, aW, float2( 0.0f,  0.0f) - sub, dir, len2, lob, clp, f);
+    FsrEasuTap(aC, aW, float2( 1.0f,  0.0f) - sub, dir, len2, lob, clp, g);
+    FsrEasuTap(aC, aW, float2( 2.0f,  0.0f) - sub, dir, len2, lob, clp, h);
+    FsrEasuTap(aC, aW, float2(-1.0f,  1.0f) - sub, dir, len2, lob, clp, i);
+    FsrEasuTap(aC, aW, float2( 0.0f,  1.0f) - sub, dir, len2, lob, clp, j);
+    FsrEasuTap(aC, aW, float2( 1.0f,  1.0f) - sub, dir, len2, lob, clp, k);
+    FsrEasuTap(aC, aW, float2( 2.0f,  1.0f) - sub, dir, len2, lob, clp, l);
+    FsrEasuTap(aC, aW, float2( 0.0f,  2.0f) - sub, dir, len2, lob, clp, n);
+    FsrEasuTap(aC, aW, float2( 1.0f,  2.0f) - sub, dir, len2, lob, clp, o);
+
+    float3 outRGB = clamp(aC / max(aW, 1e-4f), min4, max4);
+    return float4(saturate(outRGB), 1.0f);
+}
+)";
+
+const char* g_fsrRcasPS = R"(
+Texture2D srcTex : register(t0);
+cbuffer Params : register(b0) {
+    float4 uvRect;    // (uMin, vMin, uSize, vSize)
+    float4 vigParams; // (strength, innerRadius, outerRadius, fadeBlack)
+    float4 texelInfo; // (1/srcW, 1/srcH, sharpStrength, unused)
+    float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
+};
+
+float RcasLuma(float3 c) {
+    return c.r * 0.25f + c.g * 0.50f + c.b * 0.25f;
+}
+
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 srcSz = max(sizeInfo.xy, float2(2.0f, 2.0f));
+    int2 maxCoord = int2(srcSz) - int2(1, 1);
+    float2 sampleUV = uvRect.xy + uv * uvRect.zw;
+    int2 p = clamp(int2(floor(sampleUV * srcSz)), int2(0, 0), maxCoord);
+
+    float3 b = srcTex.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), maxCoord), 0)).rgb;
+    float3 d = srcTex.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), maxCoord), 0)).rgb;
+    float3 e = srcTex.Load(int3(p, 0)).rgb;
+    float3 f = srcTex.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), maxCoord), 0)).rgb;
+    float3 h = srcTex.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), maxCoord), 0)).rgb;
+
+    float bL = RcasLuma(b), dL = RcasLuma(d), eL = RcasLuma(e), fL = RcasLuma(f), hL = RcasLuma(h);
+    float mn4L = min(min(bL, dL), min(fL, hL));
+    float mx4L = max(max(bL, dL), max(fL, hL));
+    float hitMin = min(mn4L, eL) / max(4.0f * max(mx4L, eL), 1e-5f);
+    float hitMax = (1.0f - max(mx4L, eL)) / max(4.0f * (1.0f - min(mn4L, eL)), 1e-5f);
+    float sharp = saturate(texelInfo.z);
+    float maxNegLobe = lerp(0.06f, 0.19f, sharp);
+    float lobe = (sharp > 0.001f) ? clamp(-min(hitMin, hitMax), -maxNegLobe, 0.0f) : 0.0f;
+
+    // Subtle noise suppression near high-frequency texels
+    float nz = 0.25f * (bL + dL + fL + hL) - eL;
+    float rangeL = max(max(mx4L, eL) - min(mn4L, eL), 1e-5f);
+    lobe *= (1.0f - 0.35f * saturate(abs(nz) / rangeL));
+
+    float3 outRGB = saturate((e + lobe * (b + d + f + h)) / max(1.0f + 4.0f * lobe, 1e-4f));
+    if (vigParams.x > 0.001f) {
+        float2 dv = (uv - float2(0.5f, 0.5f)) * 2.0f;
+        float dist = length(dv);
+        float v = smoothstep(vigParams.y, vigParams.z, dist) * vigParams.x;
+        outRGB *= saturate(1.0f - v);
+    }
+    if (vigParams.w > 0.001f) {
+        outRGB *= saturate(1.0f - vigParams.w);
+    }
+    return float4(outRGB, 1.0f);
+}
+)";
+
+const char* g_nisPS = R"(
+Texture2D srcTex : register(t0);
+cbuffer Params : register(b0) {
+    float4 uvRect;    // (uMin, vMin, uSize, vSize)
+    float4 vigParams; // (strength, innerRadius, outerRadius, fadeBlack)
+    float4 texelInfo; // (1/srcW, 1/srcH, sharpStrength, unused)
+    float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
+};
+
+float NisLuma(float3 c) {
+    return dot(c, float3(0.27f, 0.67f, 0.06f));
+}
+
+float3 LoadNis(int2 coord, int2 maxCoord) {
+    return srcTex.Load(int3(clamp(coord, int2(0, 0), maxCoord), 0)).rgb;
+}
+
+float4 BicubicWeights(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    // Catmull-Rom 4-tap kernel
+    return float4(
+        -0.5f * f + f2 - 0.5f * f3,
+         1.0f - 2.5f * f2 + 1.5f * f3,
+         0.5f * f + 2.0f * f2 - 1.5f * f3,
+        -0.5f * f2 + 0.5f * f3
+    );
+}
+
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 srcSz = max(sizeInfo.xy, float2(2.0f, 2.0f));
+    int2 maxCoord = int2(srcSz) - int2(1, 1);
+    float2 sampleUV = uvRect.xy + uv * uvRect.zw;
+    float2 pp = sampleUV * srcSz - float2(0.5f, 0.5f);
+    float2 fp = floor(pp);
+    float2 sub = pp - fp;
+    int2 ip = int2(fp);
+
+    float3 p[4][4];
+    float l[4][4];
+    [unroll]
+    for (int j = 0; j < 4; ++j) {
+        [unroll]
+        for (int i = 0; i < 4; ++i) {
+            p[j][i] = LoadNis(ip + int2(i - 1, j - 1), maxCoord);
+            l[j][i] = NisLuma(p[j][i]);
+        }
+    }
+
+    // 4-orientation directional edge detector (0 / 90 / 45 / 135 deg)
+    float eH   = abs(l[1][0] - l[1][2]) + abs(l[2][0] - l[2][2]);
+    float eV   = abs(l[0][1] - l[2][1]) + abs(l[0][2] - l[2][2]);
+    float eD1  = abs(l[0][0] - l[2][2]) + abs(l[1][0] - l[2][1]);
+    float eD2  = abs(l[0][2] - l[2][0]) + abs(l[1][2] - l[2][1]);
+    float edgeDir = saturate(max(abs(eH - eV), abs(eD1 - eD2)) * 2.5f);
+
+    float4 wx = BicubicWeights(sub.x);
+    float4 wy = BicubicWeights(sub.y);
+    float3 bicubic = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int jj = 0; jj < 4; ++jj) {
+        float3 rowC = p[jj][0] * wx.x + p[jj][1] * wx.y + p[jj][2] * wx.z + p[jj][3] * wx.w;
+        float w = (jj == 0) ? wy.x : ((jj == 1) ? wy.y : ((jj == 2) ? wy.z : wy.w));
+        bicubic += rowC * w;
+    }
+
+    float3 c00 = p[1][1], c10 = p[1][2], c01 = p[2][1], c11 = p[2][2];
+    float3 min4 = min(min(c00, c10), min(c01, c11));
+    float3 max4 = max(max(c00, c10), max(c01, c11));
+    float3 bilin = lerp(lerp(c00, c10, sub.x), lerp(c01, c11, sub.x), sub.y);
+    float3 upscaled = clamp(lerp(bilin, bicubic, 0.55f + 0.45f * edgeDir), min4, max4);
+
+    // NIS directional adaptive unsharp mask with halo clamp
+    float sharp = saturate(texelInfo.z);
+    if (sharp > 0.001f) {
+        float3 localAvg = 0.25f * (p[0][1] + p[2][1] + p[1][0] + p[1][2]);
+        float3 diagAvg  = 0.25f * (p[0][0] + p[0][2] + p[2][0] + p[2][2]);
+        float3 blur     = lerp(localAvg, diagAvg, 0.35f);
+        float3 diff     = upscaled - blur;
+        float contrast  = max(max4.g - min4.g, 1e-4f);
+        float gain      = sharp * lerp(0.85f, 1.35f, saturate(contrast * 3.0f));
+        upscaled = clamp(upscaled + diff * gain, min4 * 0.92f, max4 + (1.0f - max4) * 0.08f);
+    }
+
+    float3 outRGB = saturate(upscaled);
+    if (vigParams.x > 0.001f) {
+        float2 dv = (uv - float2(0.5f, 0.5f)) * 2.0f;
+        float dist = length(dv);
+        float v = smoothstep(vigParams.y, vigParams.z, dist) * vigParams.x;
+        outRGB *= saturate(1.0f - v);
+    }
+    if (vigParams.w > 0.001f) {
+        outRGB *= saturate(1.0f - vigParams.w);
+    }
+    return float4(outRGB, 1.0f);
+}
+)";
+
+const char* g_depthCopyPS = R"(
+#ifdef MSAA_DEPTH
+Texture2DMS<float> srcDepth : register(t0);
+#else
+Texture2D<float> srcDepth : register(t0);
+#endif
+cbuffer Params : register(b0) {
+    float4 uvRect;
+    float4 vigParams; // x = invertZ (1 for Reverse-Z -> Standard-Z)
+    float4 texelInfo;
+    float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
+};
+
+float LoadNormDepth(float2 uv) {
+    float2 sz = max(sizeInfo.xy, float2(1.0f, 1.0f));
+    int2 c = int2(clamp(floor(uv * sz), float2(0.0f, 0.0f), sz - float2(1.0f, 1.0f)));
+#ifdef MSAA_DEPTH
+    float d = srcDepth.Load(c, 0);
+#else
+    float d = srcDepth.Load(int3(c, 0));
+#endif
+    return (vigParams.x > 0.5f) ? saturate(1.0f - d) : saturate(d);
+}
+
+float4 main_rtv(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float z = LoadNormDepth(uv);
+    return float4(z, z, z, 1.0f);
+}
+
+void main_dsv(float4 pos : SV_Position, float2 uv : TEXCOORD0, out float outDepth : SV_Depth) {
+    outDepth = LoadNormDepth(uv);
 }
 )";
 
@@ -105,7 +420,7 @@ cbuffer UIBlitParams : register(b0) {
     float4 uvRect;     // (uMin, vMin, uSize, vSize)
     float4 cursorInfo; // (cursorU, cursorV, visible, isOpaqueMode)
     float4 texInfo;    // (texW, texH, hasUiTex, isLaserPointer)
-    float4 panelStyle; // (slateBacking, deskGrabBar, isDragging, unused)
+    float4 panelStyle; // (slateBacking, deskGrabBar, isDragging, fadeBlack)
 };
 
 float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2) {
@@ -209,6 +524,14 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         }
     }
 
+    if (panelStyle.w > 0.001f) {
+        float keep = saturate(1.0f - panelStyle.w);
+        outRGB *= keep;
+        if (cursorInfo.w < 0.5f) {
+            outA *= keep;
+        }
+    }
+
     return float4(outRGB, outA);
 }
 )";
@@ -224,6 +547,52 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 )";
 
+const char* g_rearMirrorPS = R"(
+Texture2D srcTex : register(t0);
+SamplerState linSamp : register(s0);
+cbuffer BlitParams : register(b0) {
+    float4 uvRect;     // (texW, texH, repositioning, pad)
+    float4 vigParams;  // (unused, unused, unused, fadeBlack)
+    float4 casParams;  // unused
+};
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 texSz = max(uvRect.xy, float2(64.0f, 32.0f));
+    float2 pPx = (uv - 0.5f) * texSz;
+    float2 halfSz = 0.5f * texSz - float2(2.0f, 2.0f);
+    float radius = 18.0f;
+    float2 q = abs(pPx) - (halfSz - float2(radius, radius));
+    float dOut = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - radius;
+
+    float outerA = smoothstep(1.2f, -0.8f, dOut);
+    if (outerA <= 0.001f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float dGlass = dOut + 5.5f;
+    float glassMask = smoothstep(0.9f, -0.9f, dGlass);
+
+    float2 c = uv - 0.5f;
+    float r2 = dot(c, c);
+    float2 curveUV = 0.5f + c * (1.0f - 0.06f * r2);
+    float2 mirUV = clamp(float2(1.0f - curveUV.x, curveUV.y), float2(0.002f, 0.002f), float2(0.998f, 0.998f));
+
+    float3 mirRgb = srcTex.Sample(linSamp, mirUV).rgb;
+    mirRgb *= float3(0.95f, 0.98f, 1.02f);
+    float topSheen = smoothstep(0.60f, 0.0f, uv.y) * 0.025f;
+    mirRgb = saturate(mirRgb + topSheen);
+
+    float innerRim = smoothstep(2.2f, 0.0f, abs(dGlass));
+    float3 bezelCol = (uvRect.z > 0.5f)
+        ? float3(0.18f, 0.96f, 0.54f)
+        : lerp(float3(0.045f, 0.055f, 0.072f), float3(0.32f, 0.37f, 0.44f), innerRim);
+
+    float3 finalRgb = lerp(bezelCol, mirRgb, glassMask);
+    float keep = saturate(1.0f - vigParams.w);
+    float finalA = outerA * keep;
+    return float4(finalRgb * finalA, finalA);
+}
+)";
+
 struct BlitParams {
     float uMin;
     float vMin;
@@ -232,13 +601,17 @@ struct BlitParams {
     float vigStrength;
     float vigInner;
     float vigOuter;
-    float pad0;
+    float fadeBlack;
     float invSrcW;
     float invSrcH;
     float casStrength;
     float pad1;
+    float srcW;
+    float srcH;
+    float dstW;
+    float dstH;
 };
-static_assert(sizeof(BlitParams) == 48, "BlitParams must be 16-byte aligned");
+static_assert(sizeof(BlitParams) == 64, "BlitParams must be 16-byte aligned");
 
 struct MirrorParams {
     float uShift;
@@ -268,7 +641,7 @@ struct UIBlitParams {
     float slateBacking;
     float deskGrabBar;
     float isDragging;
-    float pad0;
+    float fadeBlack;
 };
 static_assert(sizeof(UIBlitParams) == 64, "UIBlitParams must be 16-byte aligned");
 
@@ -364,6 +737,63 @@ bool IsSrgbFormat(DXGI_FORMAT fmt) {
     return fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
            fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
+DXGI_FORMAT ToTypelessDepthFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_TYPELESS;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24G8_TYPELESS;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32G8X24_TYPELESS;
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_TYPELESS;
+        default:
+            return fmt;
+    }
+}
+
+DXGI_FORMAT ToDepthSrvFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_UNORM;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+XrFovf ApplyFovCrop(const XrFovf& rawFov, float cropScale) {
+    const float s = std::clamp(cropScale, 0.70f, 1.00f);
+    if (s >= 0.999f) return rawFov;
+    XrFovf out = rawFov;
+    out.angleLeft  = std::atan(std::tan(rawFov.angleLeft)  * s);
+    out.angleRight = std::atan(std::tan(rawFov.angleRight) * s);
+    out.angleUp    = std::atan(std::tan(rawFov.angleUp)    * s);
+    out.angleDown  = std::atan(std::tan(rawFov.angleDown)  * s);
+    return out;
 }
 
 DXGI_FORMAT ToTypeless8Bit(DXGI_FORMAT fmt) {
@@ -476,6 +906,29 @@ float ExtractOpenXRYaw(const XrQuaternionf& q) {
     float fwdZ = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
     if ((fwdX * fwdX + fwdZ * fwdZ) < 1e-4f) return 0.0f;
     return std::atan2(-fwdX, -fwdZ);
+}
+
+void ComputeRecenteredYawPitchXR(const XrQuaternionf& ori, float recenterYaw,
+                                 float& outYawRad, float& outPitchRad) {
+    const float ux = ori.x, uy = ori.y, uz = ori.z, uw = ori.w;
+    const float n2 = ux * ux + uy * uy + uz * uz + uw * uw;
+    XrQuaternionf nq{ 0.0f, 0.0f, 0.0f, 1.0f };
+    if (n2 >= 1e-8f) {
+        const float inv = 1.0f / std::sqrt(n2);
+        nq = { ux * inv, uy * inv, uz * inv, uw * inv };
+    }
+    const float fwdX = -2.0f * (nq.x * nq.z + nq.w * nq.y);
+    const float fwdY =  2.0f * (nq.w * nq.x - nq.y * nq.z);
+    const float fwdZ = -(1.0f - 2.0f * (nq.x * nq.x + nq.y * nq.y));
+
+    const float c = std::cos(-recenterYaw);
+    const float s = std::sin(-recenterYaw);
+    const float relX =  c * fwdX + s * fwdZ;
+    const float relZ = -s * fwdX + c * fwdZ;
+
+    outYawRad = ((relX * relX + relZ * relZ) >= 1e-4f)
+        ? std::atan2(-relX, -relZ) : 0.0f;
+    outPitchRad = -std::asin(std::clamp(fwdY, -1.0f, 1.0f));
 }
 
 XrVector3f RotateVecXR(const XrQuaternionf& q, const XrVector3f& v) {
@@ -768,14 +1221,49 @@ void OpenXRManager::SetGameVibration(float left, float right) {
     m_lastGameVibMs = GetTickCount64();
 }
 
+void OpenXRManager::GetShootManiaVRInput(ShootManiaVRInput& outInput) {
+    std::lock_guard<std::mutex> lock(m_smMutex);
+    outInput = m_smInput;
+}
+
+bool OpenXRManager::GetShootManiaBodyPoses(ShootManiaBodyPoses& outPoses) {
+    std::lock_guard<std::mutex> lock(m_smMutex);
+    outPoses = m_smBodyPoses;
+    return outPoses.valid;
+}
+
+float OpenXRManager::PeekShootManiaTurnDelta() {
+    std::lock_guard<std::mutex> lock(m_smMutex);
+    return m_smPendingTurnDeltaYaw;
+}
+
+float OpenXRManager::ConsumeShootManiaTurnDelta() {
+    std::lock_guard<std::mutex> lock(m_smMutex);
+    const float d = m_smPendingTurnDeltaYaw;
+    m_smPendingTurnDeltaYaw = 0.0f;
+    return d;
+}
+
+bool OpenXRManager::ConsumeShootManiaRecenterFlag() {
+    std::lock_guard<std::mutex> lock(m_smMutex);
+    const bool r = m_smRecenterRequested;
+    m_smRecenterRequested = false;
+    return r;
+}
+
 void OpenXRManager::NotifyNonVrDriveInput() {
     m_lastNonVrDriveMs.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
 void OpenXRManager::StartRepositionMode(int mode) {
-    if (mode < 1 || mode > REPOS_MODE_WHEEL) {
+    if (mode < 1 || mode > REPOS_MODE_SM_HUD_END) {
         m_repositionMode.store(0, std::memory_order_release);
         m_reposDragging = false;
+        if (m_reposDirty) {
+            SaveVRConfig();
+            m_reposDirty = false;
+            LOG("Flushed Grab-to-Place pose on mode exit");
+        }
         return;
     }
     VRConfig cfg;
@@ -783,10 +1271,20 @@ void OpenXRManager::StartRepositionMode(int mode) {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         cfg = GetVRConfig();
     }
-    const bool isWheel = (mode == REPOS_MODE_WHEEL);
-    const int panelIdx = std::clamp(mode - 1, 0, HUD_PANEL_COUNT - 1);
-    m_reposLivePose = isWheel ? ComputeAirWheelPose(cfg) : ComputeHudPanelPose(cfg, panelIdx);
+    const bool isWheel  = (mode == REPOS_MODE_WHEEL);
+    const bool isMirror = (mode == REPOS_MODE_MIRROR);
+    const bool isSmHud  = (mode >= REPOS_MODE_SM_HUD_BASE && mode <= REPOS_MODE_SM_HUD_END);
+    const int panelIdx  = std::clamp(mode - 1, 0, HUD_PANEL_COUNT - 1);
+    const int smIdx     = std::clamp(mode - REPOS_MODE_SM_HUD_BASE, 0, SM_HUD_PANEL_COUNT - 1);
+    if (isSmHud) {
+        bool dummyView = false;
+        m_reposLivePose = ComputeSmHudPanelPose(cfg, smIdx, true, dummyView);
+    } else {
+        m_reposLivePose = isWheel ? ComputeAirWheelPose(cfg)
+                                  : (isMirror ? ComputeMirrorPose(cfg) : ComputeHudPanelPose(cfg, panelIdx));
+    }
     m_reposDragging = false;
+    m_reposDirty = false;
     m_prevReposGrip[0] = m_prevReposGrip[1] = false;
     m_reposExitLatch = true;
     m_prevReposBtnX = true;
@@ -798,8 +1296,13 @@ void OpenXRManager::StartRepositionMode(int mode) {
         "Speed/Telemetry", "Race Timer", "Checkpoints/Split", "Rank/Medals",
         "4-Wheel Grip", "CP Compass", "Split Delta Bar"
     };
+    static const char* kSmPanelLogNames[SM_HUD_PANEL_COUNT] = {
+        "SM Armor/Stamina", "SM Weapon/Ammo", "SM Match Timer", "SM Score/Combat"
+    };
     LOG("Entered VR Grab-to-Place mode: %s (profile=[%s])",
-        isWheel ? "Air Steering Wheel" : kPanelLogNames[panelIdx], cfg.activeProfileKey.c_str());
+        isSmHud ? kSmPanelLogNames[smIdx]
+                : (isWheel ? "Air Steering Wheel" : (isMirror ? "Rearview Mirror [EXP]" : kPanelLogNames[panelIdx])),
+        cfg.activeProfileKey.c_str());
 }
 
 bool OpenXRManager::LoadOpenXRRuntime() {
@@ -914,6 +1417,9 @@ bool OpenXRManager::CreateInstance() {
     m_extHpReverb = false;
     m_extFbTouchPro = false;
     m_extMetaTouchPlus = false;
+    m_extCompositionLayerDepth = false;
+    m_depthRuntimeOk = true;
+    m_loggedFirstDepthSubmit = false;
 
     std::vector<const char*> enabledExts;
     enabledExts.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
@@ -947,6 +1453,10 @@ bool OpenXRManager::CreateInstance() {
                     enabledExts.push_back(XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME);
                     m_extMetaTouchPlus = true;
                 }
+                if (hasExt(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) {
+                    enabledExts.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+                    m_extCompositionLayerDepth = true;
+                }
             }
         }
     }
@@ -962,8 +1472,8 @@ bool OpenXRManager::CreateInstance() {
 
     XrResult res = m_xrCreateInstance(&createInfo, &m_instance);
     if (XR_FAILED(res)) {
-        // Fallback: retry with strictly core KHR_D3D11_enable if optional controller extensions failed
-        m_extBdController = m_extHpReverb = m_extFbTouchPro = m_extMetaTouchPlus = false;
+        // Fallback: retry with strictly core KHR_D3D11_enable if optional extensions failed
+        m_extBdController = m_extHpReverb = m_extFbTouchPro = m_extMetaTouchPlus = m_extCompositionLayerDepth = false;
         const char* coreExt = XR_KHR_D3D11_ENABLE_EXTENSION_NAME;
         createInfo.enabledExtensionCount = 1;
         createInfo.enabledExtensionNames = &coreExt;
@@ -1016,9 +1526,10 @@ bool OpenXRManager::CreateInstance() {
     GET_XR_PROC_OPT(xrPathToString);
 
     if (m_getSystemFailCount == 0) {
-        LOG("OpenXR instance created successfully (%p, exts: BD=%d HP=%d FB=%d Meta=%d)",
+        LOG("OpenXR instance created successfully (%p, exts: BD=%d HP=%d FB=%d Meta=%d Depth=%d)",
             m_instance, m_extBdController ? 1 : 0, m_extHpReverb ? 1 : 0,
-            m_extFbTouchPro ? 1 : 0, m_extMetaTouchPlus ? 1 : 0);
+            m_extFbTouchPro ? 1 : 0, m_extMetaTouchPlus ? 1 : 0,
+            m_extCompositionLayerDepth ? 1 : 0);
     }
     return true;
 }
@@ -1119,6 +1630,28 @@ bool OpenXRManager::CreateSession(ID3D11Device* device) {
             m_swapchainFormat = static_cast<DXGI_FORMAT>(fmts[0]);
         }
         LOG("Selected OpenXR swapchain format: %d", static_cast<int>(m_swapchainFormat));
+
+        m_depthSwapchainFormat = DXGI_FORMAT_UNKNOWN;
+        if (m_extCompositionLayerDepth) {
+            const DXGI_FORMAT preferredDepth[] = {
+                DXGI_FORMAT_D32_FLOAT,
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_D16_UNORM
+            };
+            for (DXGI_FORMAT prefD : preferredDepth) {
+                for (int64_t f : fmts) {
+                    if (static_cast<DXGI_FORMAT>(f) == prefD) {
+                        m_depthSwapchainFormat = prefD;
+                        break;
+                    }
+                }
+                if (m_depthSwapchainFormat != DXGI_FORMAT_UNKNOWN) break;
+            }
+            LOG("OpenXR depth swapchain format: %d (supported=%d)",
+                static_cast<int>(m_depthSwapchainFormat),
+                (m_depthSwapchainFormat != DXGI_FORMAT_UNKNOWN) ? 1 : 0);
+        }
     }
 
     if (!InitActions()) {
@@ -1445,6 +1978,12 @@ void OpenXRManager::DestroyActions() {
     m_btnMenuConsumedByMenu = false;
     m_tapBtnMenuPulseUntilMs = 0;
     m_settingsTriggerLatch[0] = m_settingsTriggerLatch[1] = false;
+    m_editorTriggerLatch[0] = m_editorTriggerLatch[1] = false;
+    m_laserTriggerLatch[0] = m_laserTriggerLatch[1] = false;
+    m_editorBtnLatchA = m_editorBtnLatchB = m_editorBtnLatchX = m_editorBtnLatchY = false;
+    m_editorBtnLatchMenu = m_editorBtnLatchL3 = m_editorBtnLatchR3 = false;
+    m_prevEditorForceFullUi = false;
+    m_editorClickBlockUntilMs = 0;
     m_handHadHit[0] = m_handHadHit[1] = false;
     m_handLastU[0] = m_handLastU[1] = 0.5f;
     m_handLastV[0] = m_handLastV[1] = 0.5f;
@@ -1499,12 +2038,13 @@ void OpenXRManager::DestroyActions() {
 bool OpenXRManager::InitBlitResources() {
     if (m_vs) return true;
 
-    auto compileShader = [](const char* src, const char* dbgName, const char* target, ID3DBlob** outBlob) -> bool {
+    auto compileShader = [](const char* src, const char* dbgName, const char* entry, const char* target,
+                            const D3D_SHADER_MACRO* macros, ID3DBlob** outBlob) -> bool {
         ID3DBlob* errBlob = nullptr;
-        HRESULT hr = D3DCompile(src, strlen(src), dbgName, nullptr, nullptr,
-                                "main", target, 0, 0, outBlob, &errBlob);
+        HRESULT hr = D3DCompile(src, strlen(src), dbgName, macros, nullptr,
+                                entry, target, 0, 0, outBlob, &errBlob);
         if (FAILED(hr)) {
-            LOG("ERROR: %s compile failed: %s", dbgName,
+            LOG("ERROR: %s (%s) compile failed: %s", dbgName, entry,
                 errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "unknown");
             if (errBlob) errBlob->Release();
             return false;
@@ -1518,42 +2058,51 @@ bool OpenXRManager::InitBlitResources() {
     ID3DBlob* uiPsBlob = nullptr;
     ID3DBlob* compPsBlob = nullptr;
     ID3DBlob* mirrorPsBlob = nullptr;
+    ID3DBlob* rearMirrorPsBlob = nullptr;
 
-    if (!compileShader(g_blitVS, "TM2VR_BlitVS", "vs_5_0", &vsBlob)) return false;
-    if (!compileShader(g_blitPS, "TM2VR_BlitPS", "ps_5_0", &psBlob)) {
+    if (!compileShader(g_blitVS, "TM2VR_BlitVS", "main", "vs_5_0", nullptr, &vsBlob)) return false;
+    if (!compileShader(g_blitPS, "TM2VR_BlitPS", "main", "ps_5_0", nullptr, &psBlob)) {
         vsBlob->Release();
         return false;
     }
-    if (!compileShader(g_uiBlitPS, "TM2VR_UIBlitPS", "ps_5_0", &uiPsBlob)) {
+    if (!compileShader(g_uiBlitPS, "TM2VR_UIBlitPS", "main", "ps_5_0", nullptr, &uiPsBlob)) {
         vsBlob->Release();
         psBlob->Release();
         return false;
     }
-    if (!compileShader(g_compositePS, "TM2VR_CompositePS", "ps_5_0", &compPsBlob)) {
+    if (!compileShader(g_compositePS, "TM2VR_CompositePS", "main", "ps_5_0", nullptr, &compPsBlob)) {
         vsBlob->Release();
         psBlob->Release();
         uiPsBlob->Release();
         return false;
     }
-    if (!compileShader(g_mirrorPS, "TM2VR_MirrorPS", "ps_5_0", &mirrorPsBlob)) {
+    if (!compileShader(g_mirrorPS, "TM2VR_MirrorPS", "main", "ps_5_0", nullptr, &mirrorPsBlob)) {
         vsBlob->Release();
         psBlob->Release();
         uiPsBlob->Release();
         compPsBlob->Release();
         return false;
     }
+    if (!compileShader(g_rearMirrorPS, "TM2VR_RearMirrorPS", "main", "ps_5_0", nullptr, &rearMirrorPsBlob)) {
+        vsBlob->Release();
+        psBlob->Release();
+        uiPsBlob->Release();
+        compPsBlob->Release();
+        mirrorPsBlob->Release();
+        return false;
+    }
 
     HRESULT hr = m_d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs);
     vsBlob->Release();
     if (FAILED(hr)) {
-        psBlob->Release(); uiPsBlob->Release(); compPsBlob->Release(); mirrorPsBlob->Release();
+        psBlob->Release(); uiPsBlob->Release(); compPsBlob->Release(); mirrorPsBlob->Release(); rearMirrorPsBlob->Release();
         return false;
     }
 
     hr = m_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_ps);
     psBlob->Release();
     if (FAILED(hr)) {
-        uiPsBlob->Release(); compPsBlob->Release(); mirrorPsBlob->Release();
+        uiPsBlob->Release(); compPsBlob->Release(); mirrorPsBlob->Release(); rearMirrorPsBlob->Release();
         ReleaseBlitResources();
         return false;
     }
@@ -1561,7 +2110,7 @@ bool OpenXRManager::InitBlitResources() {
     hr = m_d3d11Device->CreatePixelShader(uiPsBlob->GetBufferPointer(), uiPsBlob->GetBufferSize(), nullptr, &m_psUiBlit);
     uiPsBlob->Release();
     if (FAILED(hr)) {
-        compPsBlob->Release(); mirrorPsBlob->Release();
+        compPsBlob->Release(); mirrorPsBlob->Release(); rearMirrorPsBlob->Release();
         ReleaseBlitResources();
         return false;
     }
@@ -1569,7 +2118,7 @@ bool OpenXRManager::InitBlitResources() {
     hr = m_d3d11Device->CreatePixelShader(compPsBlob->GetBufferPointer(), compPsBlob->GetBufferSize(), nullptr, &m_psComposite);
     compPsBlob->Release();
     if (FAILED(hr)) {
-        mirrorPsBlob->Release();
+        mirrorPsBlob->Release(); rearMirrorPsBlob->Release();
         ReleaseBlitResources();
         return false;
     }
@@ -1577,9 +2126,40 @@ bool OpenXRManager::InitBlitResources() {
     hr = m_d3d11Device->CreatePixelShader(mirrorPsBlob->GetBufferPointer(), mirrorPsBlob->GetBufferSize(), nullptr, &m_psMirror);
     mirrorPsBlob->Release();
     if (FAILED(hr)) {
+        rearMirrorPsBlob->Release();
         ReleaseBlitResources();
         return false;
     }
+
+    hr = m_d3d11Device->CreatePixelShader(rearMirrorPsBlob->GetBufferPointer(), rearMirrorPsBlob->GetBufferSize(), nullptr, &m_psRearMirror);
+    rearMirrorPsBlob->Release();
+    if (FAILED(hr)) {
+        ReleaseBlitResources();
+        return false;
+    }
+
+    auto createOptionalPS = [&](const char* src, const char* dbgName, const char* entry,
+                                const D3D_SHADER_MACRO* macros, ID3D11PixelShader*& outPs) {
+        ID3DBlob* blob = nullptr;
+        if (!compileShader(src, dbgName, entry, "ps_5_0", macros, &blob) || !blob) {
+            LOG("WARNING: Optional Stage 3 shader %s (%s) unavailable; fallback active", dbgName, entry);
+            return;
+        }
+        HRESULT chr = m_d3d11Device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs);
+        blob->Release();
+        if (FAILED(chr)) {
+            LOG("WARNING: CreatePixelShader failed for %s (%s) (hr=0x%08X)", dbgName, entry, chr);
+            outPs = nullptr;
+        }
+    };
+    const D3D_SHADER_MACRO msaaDepthMacro[] = { { "MSAA_DEPTH", "1" }, { nullptr, nullptr } };
+    createOptionalPS(g_fsrEasuPS,   "TM2VR_FsrEasuPS",        "main",     nullptr,        m_psFsrEasu);
+    createOptionalPS(g_fsrRcasPS,   "TM2VR_FsrRcasPS",        "main",     nullptr,        m_psFsrRcas);
+    createOptionalPS(g_nisPS,       "TM2VR_NisPS",            "main",     nullptr,        m_psNis);
+    createOptionalPS(g_depthCopyPS, "TM2VR_DepthToRtvPS",     "main_rtv", nullptr,        m_psDepthToRtv);
+    createOptionalPS(g_depthCopyPS, "TM2VR_DepthToRtvMsaaPS", "main_rtv", msaaDepthMacro, m_psDepthToRtvMsaa);
+    createOptionalPS(g_depthCopyPS, "TM2VR_DepthToDsvPS",     "main_dsv", nullptr,        m_psDepthToDsv);
+    createOptionalPS(g_depthCopyPS, "TM2VR_DepthToDsvMsaaPS", "main_dsv", msaaDepthMacro, m_psDepthToDsvMsaa);
 
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1610,6 +2190,16 @@ bool OpenXRManager::InitBlitResources() {
     if (FAILED(m_d3d11Device->CreateDepthStencilState(&dsDesc, &m_dsState))) {
         ReleaseBlitResources();
         return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC dsWriteDesc{};
+    dsWriteDesc.DepthEnable = TRUE;
+    dsWriteDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dsWriteDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dsWriteDesc.StencilEnable = FALSE;
+    if (FAILED(m_d3d11Device->CreateDepthStencilState(&dsWriteDesc, &m_dsDepthWriteState))) {
+        LOG("WARNING: Could not create depth-write D3D11 state; OpenXR depth submission disabled");
+        m_dsDepthWriteState = nullptr;
     }
 
     D3D11_BLEND_DESC blendDesc{};
@@ -1667,6 +2257,66 @@ void OpenXRManager::ReleaseCopyTexture() {
     m_copySrvFmt = DXGI_FORMAT_UNKNOWN;
 }
 
+void OpenXRManager::ReleaseDualLeftTexture() {
+    if (m_dualLeftSRV) { m_dualLeftSRV->Release(); m_dualLeftSRV = nullptr; }
+    if (m_dualLeftTex) { m_dualLeftTex->Release(); m_dualLeftTex = nullptr; }
+    m_dualLeftW = 0;
+    m_dualLeftH = 0;
+    m_dualLeftSrcFmt = DXGI_FORMAT_UNKNOWN;
+    m_dualLeftSrvFmt = DXGI_FORMAT_UNKNOWN;
+    m_dualLeftWorldRendered.store(false, std::memory_order_relaxed);
+    m_dualLeftCaptured.store(false, std::memory_order_relaxed);
+}
+
+bool OpenXRManager::EnsureDualLeftTexture(const D3D11_TEXTURE2D_DESC& bbDesc) {
+    DXGI_FORMAT targetSrvFmt = ChooseSrvFormat(bbDesc.Format, m_swapchainFormat);
+    if (m_dualLeftTex && m_dualLeftSRV &&
+        m_dualLeftW == bbDesc.Width && m_dualLeftH == bbDesc.Height &&
+        m_dualLeftSrcFmt == bbDesc.Format && m_dualLeftSrvFmt == targetSrvFmt) {
+        return true;
+    }
+
+    ReleaseDualLeftTexture();
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = bbDesc.Width;
+    desc.Height = bbDesc.Height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = ToTypeless8Bit(bbDesc.Format);
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = m_d3d11Device->CreateTexture2D(&desc, nullptr, &m_dualLeftTex);
+    if (FAILED(hr) || !m_dualLeftTex) {
+        LOG("ERROR: CreateTexture2D for dualLeftTex failed (hr=0x%08X, fmt=%d)", hr, desc.Format);
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = targetSrvFmt;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+
+    hr = m_d3d11Device->CreateShaderResourceView(m_dualLeftTex, &srvDesc, &m_dualLeftSRV);
+    if (FAILED(hr) || !m_dualLeftSRV) {
+        LOG("ERROR: CreateShaderResourceView for dualLeftTex failed (hr=0x%08X, srvFmt=%d)", hr, targetSrvFmt);
+        ReleaseDualLeftTexture();
+        return false;
+    }
+
+    m_dualLeftW = bbDesc.Width;
+    m_dualLeftH = bbDesc.Height;
+    m_dualLeftSrcFmt = bbDesc.Format;
+    m_dualLeftSrvFmt = targetSrvFmt;
+    LOG("Dual-Eye Left texture ready: %ux%u (bbFmt=%d, texFmt=%d, srvFmt=%d, msaa=%u)",
+        m_dualLeftW, m_dualLeftH, bbDesc.Format, desc.Format, targetSrvFmt, bbDesc.SampleDesc.Count);
+    return true;
+}
+
 void OpenXRManager::ReleaseOverlayTextures() {
     for (int i = 0; i < 2; ++i) {
         if (m_uiPickStaging[i]) { m_uiPickStaging[i]->Release(); m_uiPickStaging[i] = nullptr; }
@@ -1711,9 +2361,238 @@ void OpenXRManager::ReleaseMirrorTexture() {
     m_mirrorSmoothValid = false;
 }
 
+void OpenXRManager::ReleaseRearMirrorTexture() {
+    if (m_rearMirrorSRV) { m_rearMirrorSRV->Release(); m_rearMirrorSRV = nullptr; }
+    if (m_rearMirrorRTV) { m_rearMirrorRTV->Release(); m_rearMirrorRTV = nullptr; }
+    if (m_rearMirrorTex) { m_rearMirrorTex->Release(); m_rearMirrorTex = nullptr; }
+    m_rearMirrorFmt = DXGI_FORMAT_UNKNOWN;
+    m_rearMirrorHasFrame.store(false, std::memory_order_relaxed);
+}
+
+bool OpenXRManager::EnsureRearMirrorTexture() {
+    if (!m_d3d11Device) return false;
+    const DXGI_FORMAT effFmt = IsSrgbFormat(m_swapchainFormat)
+        ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (m_rearMirrorTex && m_rearMirrorRTV && m_rearMirrorSRV && m_rearMirrorFmt == effFmt) {
+        return true;
+    }
+    ReleaseRearMirrorTexture();
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kRearMirrorW;
+    td.Height = kRearMirrorH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&td, nullptr, &m_rearMirrorTex)) || !m_rearMirrorTex) {
+        return false;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+    rtvd.Format = effFmt;
+    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvd.Texture2D.MipSlice = 0;
+    if (FAILED(m_d3d11Device->CreateRenderTargetView(m_rearMirrorTex, &rtvd, &m_rearMirrorRTV)) || !m_rearMirrorRTV) {
+        ReleaseRearMirrorTexture();
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = effFmt;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MipLevels = 1;
+    srvd.Texture2D.MostDetailedMip = 0;
+    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_rearMirrorTex, &srvd, &m_rearMirrorSRV)) || !m_rearMirrorSRV) {
+        ReleaseRearMirrorTexture();
+        return false;
+    }
+
+    m_rearMirrorFmt = effFmt;
+    return true;
+}
+
+void OpenXRManager::ReleaseUpscaleTexture() {
+    if (m_upscaleSRV) { m_upscaleSRV->Release(); m_upscaleSRV = nullptr; }
+    if (m_upscaleRTV) { m_upscaleRTV->Release(); m_upscaleRTV = nullptr; }
+    if (m_upscaleTex) { m_upscaleTex->Release(); m_upscaleTex = nullptr; }
+    m_upscaleW = 0;
+    m_upscaleH = 0;
+    m_upscaleFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+bool OpenXRManager::EnsureUpscaleTexture(uint32_t width, uint32_t height, DXGI_FORMAT format) {
+    if (!m_d3d11Device || width == 0u || height == 0u) return false;
+    if (m_upscaleTex && m_upscaleRTV && m_upscaleSRV &&
+        m_upscaleW == width && m_upscaleH == height && m_upscaleFmt == format) {
+        return true;
+    }
+    ReleaseUpscaleTexture();
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = ToTypeless8Bit(format);
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&td, nullptr, &m_upscaleTex)) || !m_upscaleTex) {
+        ReleaseUpscaleTexture();
+        return false;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+    rtvd.Format = format;
+    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvd.Texture2D.MipSlice = 0;
+    if (FAILED(m_d3d11Device->CreateRenderTargetView(m_upscaleTex, &rtvd, &m_upscaleRTV)) || !m_upscaleRTV) {
+        ReleaseUpscaleTexture();
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = format;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MipLevels = 1;
+    srvd.Texture2D.MostDetailedMip = 0;
+    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_upscaleTex, &srvd, &m_upscaleSRV)) || !m_upscaleSRV) {
+        ReleaseUpscaleTexture();
+        return false;
+    }
+
+    m_upscaleW = width;
+    m_upscaleH = height;
+    m_upscaleFmt = format;
+    return true;
+}
+
+void OpenXRManager::ReleaseDepthResources() {
+    m_dualLeftDepthValid.store(false, std::memory_order_release);
+    m_aerDepthCaptured[0] = m_aerDepthCaptured[1] = false;
+    if (m_dualLeftDepthSRV) { m_dualLeftDepthSRV->Release(); m_dualLeftDepthSRV = nullptr; }
+    if (m_dualLeftDepthRTV) { m_dualLeftDepthRTV->Release(); m_dualLeftDepthRTV = nullptr; }
+    if (m_dualLeftDepthTex) { m_dualLeftDepthTex->Release(); m_dualLeftDepthTex = nullptr; }
+    m_dualLeftDepthW = 0;
+    m_dualLeftDepthH = 0;
+    if (m_depthCopySRV) { m_depthCopySRV->Release(); m_depthCopySRV = nullptr; }
+    if (m_depthCopyTex) { m_depthCopyTex->Release(); m_depthCopyTex = nullptr; }
+    m_depthCopyW = 0;
+    m_depthCopyH = 0;
+    m_depthCopySamples = 1;
+    m_depthCopySrcFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+bool OpenXRManager::EnsureDepthCopyTexture(uint32_t width, uint32_t height, uint32_t sampleCount, DXGI_FORMAT srcFmt) {
+    if (!m_d3d11Device || width == 0u || height == 0u) return false;
+    const DXGI_FORMAT srvFmt = ToDepthSrvFormat(srcFmt);
+    if (srvFmt == DXGI_FORMAT_UNKNOWN) return false;
+    const uint32_t effSamples = (std::max)(sampleCount, 1u);
+    if (m_depthCopyTex && m_depthCopySRV &&
+        m_depthCopyW == width && m_depthCopyH == height &&
+        m_depthCopySamples == effSamples && m_depthCopySrcFmt == srcFmt) {
+        return true;
+    }
+    if (m_depthCopySRV) { m_depthCopySRV->Release(); m_depthCopySRV = nullptr; }
+    if (m_depthCopyTex) { m_depthCopyTex->Release(); m_depthCopyTex = nullptr; }
+    m_depthCopyW = 0;
+    m_depthCopyH = 0;
+    m_depthCopySamples = 1;
+    m_depthCopySrcFmt = DXGI_FORMAT_UNKNOWN;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = ToTypelessDepthFormat(srcFmt);
+    td.SampleDesc.Count = effSamples;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&td, nullptr, &m_depthCopyTex)) || !m_depthCopyTex) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = srvFmt;
+    if (effSamples > 1u) {
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    } else {
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = 1;
+        srvd.Texture2D.MostDetailedMip = 0;
+    }
+    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_depthCopyTex, &srvd, &m_depthCopySRV)) || !m_depthCopySRV) {
+        m_depthCopyTex->Release();
+        m_depthCopyTex = nullptr;
+        return false;
+    }
+
+    m_depthCopyW = width;
+    m_depthCopyH = height;
+    m_depthCopySamples = effSamples;
+    m_depthCopySrcFmt = srcFmt;
+    return true;
+}
+
+bool OpenXRManager::EnsureDualLeftDepthTexture(uint32_t width, uint32_t height) {
+    if (!m_d3d11Device || width == 0u || height == 0u) return false;
+    if (m_dualLeftDepthTex && m_dualLeftDepthRTV && m_dualLeftDepthSRV &&
+        m_dualLeftDepthW == width && m_dualLeftDepthH == height) {
+        return true;
+    }
+    m_dualLeftDepthValid.store(false, std::memory_order_release);
+    if (m_dualLeftDepthSRV) { m_dualLeftDepthSRV->Release(); m_dualLeftDepthSRV = nullptr; }
+    if (m_dualLeftDepthRTV) { m_dualLeftDepthRTV->Release(); m_dualLeftDepthRTV = nullptr; }
+    if (m_dualLeftDepthTex) { m_dualLeftDepthTex->Release(); m_dualLeftDepthTex = nullptr; }
+    m_dualLeftDepthW = 0;
+    m_dualLeftDepthH = 0;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&td, nullptr, &m_dualLeftDepthTex)) || !m_dualLeftDepthTex) {
+        return false;
+    }
+
+    if (FAILED(m_d3d11Device->CreateRenderTargetView(m_dualLeftDepthTex, nullptr, &m_dualLeftDepthRTV)) || !m_dualLeftDepthRTV) {
+        m_dualLeftDepthTex->Release();
+        m_dualLeftDepthTex = nullptr;
+        return false;
+    }
+    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_dualLeftDepthTex, nullptr, &m_dualLeftDepthSRV)) || !m_dualLeftDepthSRV) {
+        m_dualLeftDepthRTV->Release(); m_dualLeftDepthRTV = nullptr;
+        m_dualLeftDepthTex->Release(); m_dualLeftDepthTex = nullptr;
+        return false;
+    }
+
+    m_dualLeftDepthW = width;
+    m_dualLeftDepthH = height;
+    return true;
+}
+
 void OpenXRManager::ReleaseBlitResources() {
     m_ctrlRenderer.Shutdown();
+    ReleaseGpuPerfQueries();
     ReleaseCopyTexture();
+    ReleaseDualLeftTexture();
+    ReleaseUpscaleTexture();
+    ReleaseDepthResources();
+    ReleaseRearMirrorTexture();
     ReleaseMirrorTexture();
     ReleaseOverlayTextures();
     ReleaseUIBlendCache();
@@ -1721,9 +2600,18 @@ void OpenXRManager::ReleaseBlitResources() {
     if (m_cbUiParams) { m_cbUiParams->Release(); m_cbUiParams = nullptr; }
     if (m_cbParams) { m_cbParams->Release(); m_cbParams = nullptr; }
     if (m_blendState) { m_blendState->Release(); m_blendState = nullptr; }
+    if (m_dsDepthWriteState) { m_dsDepthWriteState->Release(); m_dsDepthWriteState = nullptr; }
     if (m_dsState) { m_dsState->Release(); m_dsState = nullptr; }
     if (m_rsState) { m_rsState->Release(); m_rsState = nullptr; }
     if (m_sampler) { m_sampler->Release(); m_sampler = nullptr; }
+    if (m_psDepthToDsvMsaa) { m_psDepthToDsvMsaa->Release(); m_psDepthToDsvMsaa = nullptr; }
+    if (m_psDepthToDsv) { m_psDepthToDsv->Release(); m_psDepthToDsv = nullptr; }
+    if (m_psDepthToRtvMsaa) { m_psDepthToRtvMsaa->Release(); m_psDepthToRtvMsaa = nullptr; }
+    if (m_psDepthToRtv) { m_psDepthToRtv->Release(); m_psDepthToRtv = nullptr; }
+    if (m_psNis) { m_psNis->Release(); m_psNis = nullptr; }
+    if (m_psFsrRcas) { m_psFsrRcas->Release(); m_psFsrRcas = nullptr; }
+    if (m_psFsrEasu) { m_psFsrEasu->Release(); m_psFsrEasu = nullptr; }
+    if (m_psRearMirror) { m_psRearMirror->Release(); m_psRearMirror = nullptr; }
     if (m_psMirror) { m_psMirror->Release(); m_psMirror = nullptr; }
     if (m_psComposite) { m_psComposite->Release(); m_psComposite = nullptr; }
     if (m_psUiBlit) { m_psUiBlit->Release(); m_psUiBlit = nullptr; }
@@ -2092,11 +2980,15 @@ void OpenXRManager::BlitSRVToRTV(ID3D11RenderTargetView* targetRTV, ID3D11Shader
         p->vigStrength = 0.0f;
         p->vigInner = 0.55f;
         p->vigOuter = 1.25f;
-        p->pad0 = 0.0f;
+        p->fadeBlack = 0.0f;
         p->invSrcW = 0.0f;
         p->invSrcH = 0.0f;
         p->casStrength = 0.0f;
         p->pad1 = 0.0f;
+        p->srcW = static_cast<float>(width);
+        p->srcH = static_cast<float>(height);
+        p->dstW = static_cast<float>(width);
+        p->dstH = static_cast<float>(height);
         m_d3d11Context->Unmap(m_cbParams, 0);
     }
 
@@ -2150,14 +3042,276 @@ void OpenXRManager::DestroySwapchain(OpenXRSwapchain& sc) {
 void OpenXRManager::DestroyAllSwapchains() {
     DestroySwapchain(m_eyeSwapchains[0]);
     DestroySwapchain(m_eyeSwapchains[1]);
+    DestroyDepthSwapchain(m_depthSwapchains[0]);
+    DestroyDepthSwapchain(m_depthSwapchains[1]);
     DestroySwapchain(m_ctrlEyeSwapchains[0]);
     DestroySwapchain(m_ctrlEyeSwapchains[1]);
     DestroySwapchain(m_quadSwapchain);
     DestroySwapchain(m_settingsSwapchain);
     DestroySwapchain(m_overlaySwapchain);
+    DestroySwapchain(m_perfSwapchain);
+    DestroySwapchain(m_rearMirrorSwapchain);
     for (int i = 0; i < HUD_PANEL_COUNT; ++i) {
         DestroySwapchain(m_hudSwapchains[i]);
     }
+}
+
+void OpenXRManager::DestroyDepthSwapchain(OpenXRDepthSwapchain& sc) {
+    for (auto* dsv : sc.dsvs) {
+        if (dsv) dsv->Release();
+    }
+    sc.dsvs.clear();
+    sc.images.clear();
+    if (sc.handle != XR_NULL_HANDLE && m_xrDestroySwapchain) {
+        m_xrDestroySwapchain(sc.handle);
+        sc.handle = XR_NULL_HANDLE;
+    }
+    sc.width = 0;
+    sc.height = 0;
+    sc.format = DXGI_FORMAT_UNKNOWN;
+}
+
+bool OpenXRManager::EnsureDepthSwapchain(OpenXRDepthSwapchain& sc, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+    if (format == DXGI_FORMAT_UNKNOWN || width == 0u || height == 0u) return false;
+    if (sc.handle != XR_NULL_HANDLE && sc.width == width && sc.height == height && sc.format == format) {
+        return true;
+    }
+
+    DestroyDepthSwapchain(sc);
+
+    XrSwapchainCreateInfo info{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+    info.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    info.format = format;
+    info.sampleCount = 1;
+    info.width = width;
+    info.height = height;
+    info.faceCount = 1;
+    info.arraySize = 1;
+    info.mipCount = 1;
+
+    XrResult res = m_xrCreateSwapchain(m_session, &info, &sc.handle);
+    if (XR_FAILED(res)) {
+        LOG("ERROR: xrCreateSwapchain depth (%ux%u fmt=%d) failed: %d", width, height, format, res);
+        m_depthRuntimeOk = false;
+        return false;
+    }
+
+    uint32_t count = 0;
+    m_xrEnumerateSwapchainImages(sc.handle, 0, &count, nullptr);
+    sc.images.resize(count, { XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR });
+    m_xrEnumerateSwapchainImages(sc.handle, count, &count,
+                                 reinterpret_cast<XrSwapchainImageBaseHeader*>(sc.images.data()));
+
+    sc.dsvs.resize(count, nullptr);
+    for (uint32_t i = 0; i < count; ++i) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+        dsvd.Format = format;
+        dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        dsvd.Texture2D.MipSlice = 0;
+        HRESULT hr = m_d3d11Device->CreateDepthStencilView(sc.images[i].texture, &dsvd, &sc.dsvs[i]);
+        if (FAILED(hr)) {
+            LOG("ERROR: CreateDepthStencilView failed for depth swapchain image %u (hr=0x%08X)", i, hr);
+            DestroyDepthSwapchain(sc);
+            m_depthRuntimeOk = false;
+            return false;
+        }
+    }
+
+    sc.width = width;
+    sc.height = height;
+    sc.format = format;
+    LOG("OpenXR Depth Swapchain created: %ux%u fmt=%d (%u images)", width, height, format, count);
+    return true;
+}
+
+void OpenXRManager::ComputeEyeSwapchainSize(uint32_t bbW, uint32_t bbH, int upscalerMode,
+                                            uint32_t& outW, uint32_t& outH) const {
+    outW = bbW;
+    outH = bbH;
+    if (bbW == 0u || bbH == 0u) return;
+    if (upscalerMode != VR_UPSCALE_FSR1 && upscalerMode != VR_UPSCALE_NIS) return;
+
+    const uint32_t recW = m_viewConfigs[0].recommendedImageRectWidth;
+    const uint32_t recH = m_viewConfigs[0].recommendedImageRectHeight;
+    if (recW < 640u || recH < 640u) return;
+
+    const double aspect = static_cast<double>(bbW) / static_cast<double>(bbH);
+    const double recPixels = static_cast<double>(recW) * static_cast<double>(recH);
+    const double nativeH = std::sqrt(recPixels / (std::max)(aspect, 0.5)) * 1.09;
+    uint32_t targetH = static_cast<uint32_t>(std::lround(nativeH));
+    targetH = (targetH + 7u) & ~7u;
+    targetH = std::clamp(targetH, bbH, 2304u);
+    uint32_t targetW = static_cast<uint32_t>(std::lround(static_cast<double>(targetH) * aspect));
+    targetW = (targetW + 7u) & ~7u;
+    targetW = std::clamp(targetW, bbW, 4096u);
+    outW = targetW;
+    outH = targetH;
+}
+
+bool OpenXRManager::ResolveSceneDepthToRTV(ID3D11RenderTargetView* dstRtv, uint32_t dstW, uint32_t dstH,
+                                           float& outNearZ, float& outFarZ) {
+    if (!dstRtv || !m_d3d11Context || !m_vs || !m_cbParams || !m_psDepthToRtv) return false;
+
+    D3D11Hook::CapturedSceneDepth snap{};
+    if (!D3D11Hook::AcquireSceneDepthSnapshot(snap)) return false;
+
+    ID3D11ShaderResourceView* srcSRV = snap.srv;
+    if (!srcSRV) {
+        if (EnsureDepthCopyTexture(snap.width, snap.height, snap.sampleCount, snap.format)) {
+            m_d3d11Context->CopyResource(m_depthCopyTex, snap.tex);
+            srcSRV = m_depthCopySRV;
+        }
+    }
+    const bool isMsaa = (snap.sampleCount > 1u);
+    const uint32_t srcW = snap.width;
+    const uint32_t srcH = snap.height;
+
+    if (!srcSRV) {
+        if (snap.srv) snap.srv->Release();
+        if (snap.tex) snap.tex->Release();
+        return false;
+    }
+
+    ID3D11PixelShader* ps = isMsaa ? m_psDepthToRtvMsaa : m_psDepthToRtv;
+    if (!ps) {
+        if (snap.srv) snap.srv->Release();
+        if (snap.tex) snap.tex->Release();
+        return false;
+    }
+
+    uint32_t zMode = 2u;
+    GameHooks::GetLastSceneDepthParams(outNearZ, outFarZ, zMode);
+    const bool invertZ = (zMode >= 2u);
+
+    {
+        D3D11StateBackup guard(m_d3d11Context);
+
+        // Bind target BEFORE binding depth SRV so source depth texture is unbound from DSV first
+        m_d3d11Context->OMSetRenderTargets(1, &dstRtv, nullptr);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            auto* p = static_cast<BlitParams*>(mapped.pData);
+            *p = {};
+            p->uSize = 1.0f;
+            p->vSize = 1.0f;
+            p->vigStrength = invertZ ? 1.0f : 0.0f;
+            p->srcW = static_cast<float>(srcW);
+            p->srcH = static_cast<float>(srcH);
+            p->dstW = static_cast<float>(dstW);
+            p->dstH = static_cast<float>(dstH);
+            m_d3d11Context->Unmap(m_cbParams, 0);
+        }
+
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH), 0.0f, 1.0f };
+        m_d3d11Context->RSSetViewports(1, &vp);
+        m_d3d11Context->RSSetState(m_rsState);
+        const float bf[4] = { 0, 0, 0, 0 };
+        D3D11Hook::CallOriginalOMSetBlendState(m_d3d11Context, m_blendState, bf, 0xFFFFFFFFu);
+        m_d3d11Context->OMSetDepthStencilState(m_dsState, 0);
+        m_d3d11Context->IASetInputLayout(nullptr);
+        m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
+        m_d3d11Context->PSSetShader(ps, nullptr, 0);
+        m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->PSSetShaderResources(0, 1, &srcSRV);
+        m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+        m_d3d11Context->Draw(3, 0);
+    }
+
+    if (snap.srv) snap.srv->Release();
+    if (snap.tex) snap.tex->Release();
+    return true;
+}
+
+bool OpenXRManager::BlitDepthSRVToDepthSwapchain(OpenXRDepthSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
+                                                 uint32_t srcW, uint32_t srcH, bool isMsaa, bool invertZ) {
+    if (sc.handle == XR_NULL_HANDLE || !srcSRV || !m_d3d11Context || !m_vs || !m_cbParams || !m_dsDepthWriteState) {
+        return false;
+    }
+    ID3D11PixelShader* ps = isMsaa ? m_psDepthToDsvMsaa : m_psDepthToDsv;
+    if (!ps) return false;
+
+    uint32_t imageIndex = 0;
+    XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (XR_FAILED(m_xrAcquireSwapchainImage(sc.handle, &acquireInfo, &imageIndex))) {
+        return false;
+    }
+
+    XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(m_xrWaitSwapchainImage(sc.handle, &waitInfo))) {
+        XrSwapchainImageReleaseInfo relInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        m_xrReleaseSwapchainImage(sc.handle, &relInfo);
+        return false;
+    }
+
+    {
+        D3D11StateBackup guard(m_d3d11Context);
+
+        ID3D11DepthStencilView* dsv = sc.dsvs[imageIndex];
+        m_d3d11Context->OMSetRenderTargets(0, nullptr, dsv);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            auto* p = static_cast<BlitParams*>(mapped.pData);
+            *p = {};
+            p->uSize = 1.0f;
+            p->vSize = 1.0f;
+            p->vigStrength = invertZ ? 1.0f : 0.0f;
+            p->srcW = static_cast<float>(srcW);
+            p->srcH = static_cast<float>(srcH);
+            p->dstW = static_cast<float>(sc.width);
+            p->dstH = static_cast<float>(sc.height);
+            m_d3d11Context->Unmap(m_cbParams, 0);
+        }
+
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sc.width), static_cast<float>(sc.height), 0.0f, 1.0f };
+        m_d3d11Context->RSSetViewports(1, &vp);
+        m_d3d11Context->RSSetState(m_rsState);
+        const float bf[4] = { 0, 0, 0, 0 };
+        D3D11Hook::CallOriginalOMSetBlendState(m_d3d11Context, m_blendState, bf, 0xFFFFFFFFu);
+        m_d3d11Context->OMSetDepthStencilState(m_dsDepthWriteState, 0);
+        m_d3d11Context->IASetInputLayout(nullptr);
+        m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
+        m_d3d11Context->PSSetShader(ps, nullptr, 0);
+        m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->PSSetShaderResources(0, 1, &srcSRV);
+        m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+        m_d3d11Context->Draw(3, 0);
+    }
+
+    XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    m_xrReleaseSwapchainImage(sc.handle, &releaseInfo);
+    return true;
+}
+
+bool OpenXRManager::CaptureLiveSceneDepthToSwapchain(OpenXRDepthSwapchain& sc, float& outNearZ, float& outFarZ) {
+    D3D11Hook::CapturedSceneDepth snap{};
+    if (!D3D11Hook::AcquireSceneDepthSnapshot(snap)) return false;
+
+    ID3D11ShaderResourceView* srcSRV = snap.srv;
+    if (!srcSRV) {
+        if (EnsureDepthCopyTexture(snap.width, snap.height, snap.sampleCount, snap.format)) {
+            m_d3d11Context->CopyResource(m_depthCopyTex, snap.tex);
+            srcSRV = m_depthCopySRV;
+        }
+    }
+    bool ok = false;
+    if (srcSRV) {
+        uint32_t zMode = 2u;
+        GameHooks::GetLastSceneDepthParams(outNearZ, outFarZ, zMode);
+        ok = BlitDepthSRVToDepthSwapchain(sc, srcSRV, snap.width, snap.height,
+                                          snap.sampleCount > 1u, zMode >= 2u);
+    }
+    if (snap.srv) snap.srv->Release();
+    if (snap.tex) snap.tex->Release();
+    return ok;
 }
 
 bool OpenXRManager::EnsureSwapchain(OpenXRSwapchain& sc, uint32_t width, uint32_t height, DXGI_FORMAT format) {
@@ -2212,8 +3366,65 @@ bool OpenXRManager::EnsureSwapchain(OpenXRSwapchain& sc, uint32_t width, uint32_
 bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
                                        float uMin, float vMin, float uSize, float vSize,
                                        float vigStrength, float vigInner, float vigOuter,
-                                       float casStrength, uint32_t srcW, uint32_t srcH) {
+                                       float casStrength, uint32_t srcW, uint32_t srcH,
+                                       float fadeBlack, int upscalerMode) {
     if (!srcSRV) return false;
+
+    const uint32_t effSrcW = (srcW > 0u) ? srcW : sc.width;
+    const uint32_t effSrcH = (srcH > 0u) ? srcH : sc.height;
+    const bool useFsrTwoPass = (upscalerMode == VR_UPSCALE_FSR1) &&
+        m_psFsrEasu && m_psFsrRcas &&
+        (sc.width > effSrcW || sc.height > effSrcH) &&
+        EnsureUpscaleTexture(sc.width, sc.height, sc.format);
+
+    if (useFsrTwoPass) {
+        D3D11StateBackup guard(m_d3d11Context);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            auto* p = static_cast<BlitParams*>(mapped.pData);
+            p->uMin = uMin;
+            p->vMin = vMin;
+            p->uSize = uSize;
+            p->vSize = vSize;
+            p->vigStrength = 0.0f;
+            p->vigInner = vigInner;
+            p->vigOuter = vigOuter;
+            p->fadeBlack = 0.0f;
+            p->invSrcW = 1.0f / static_cast<float>(effSrcW);
+            p->invSrcH = 1.0f / static_cast<float>(effSrcH);
+            p->casStrength = std::clamp(casStrength, 0.0f, 1.0f);
+            p->pad1 = 0.0f;
+            p->srcW = static_cast<float>(effSrcW);
+            p->srcH = static_cast<float>(effSrcH);
+            p->dstW = static_cast<float>(sc.width);
+            p->dstH = static_cast<float>(sc.height);
+            m_d3d11Context->Unmap(m_cbParams, 0);
+        }
+
+        m_d3d11Context->OMSetRenderTargets(1, &m_upscaleRTV, nullptr);
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>(sc.width);
+        vp.Height = static_cast<float>(sc.height);
+        vp.MaxDepth = 1.0f;
+        m_d3d11Context->RSSetViewports(1, &vp);
+        m_d3d11Context->RSSetState(m_rsState);
+        const float bf[4] = { 0, 0, 0, 0 };
+        D3D11Hook::CallOriginalOMSetBlendState(m_d3d11Context, m_blendState, bf, 0xFFFFFFFFu);
+        m_d3d11Context->OMSetDepthStencilState(m_dsState, 0);
+        m_d3d11Context->IASetInputLayout(nullptr);
+        m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
+        m_d3d11Context->PSSetShader(m_psFsrEasu, nullptr, 0);
+        m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->PSSetShaderResources(0, 1, &srcSRV);
+        m_d3d11Context->PSSetSamplers(0, 1, &m_sampler);
+        m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+        m_d3d11Context->Draw(3, 0);
+    }
 
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
@@ -2232,21 +3443,40 @@ bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResource
     {
         D3D11StateBackup guard(m_d3d11Context);
 
+        ID3D11ShaderResourceView* passSrcSRV = useFsrTwoPass ? m_upscaleSRV : srcSRV;
+        const float passU = useFsrTwoPass ? 0.0f : uMin;
+        const float passV = useFsrTwoPass ? 0.0f : vMin;
+        const float passUSz = useFsrTwoPass ? 1.0f : uSize;
+        const float passVSz = useFsrTwoPass ? 1.0f : vSize;
+        const uint32_t passSrcW = useFsrTwoPass ? sc.width : effSrcW;
+        const uint32_t passSrcH = useFsrTwoPass ? sc.height : effSrcH;
+
+        ID3D11PixelShader* passPS = m_ps;
+        if (upscalerMode == VR_UPSCALE_FSR1 && m_psFsrRcas) {
+            passPS = m_psFsrRcas;
+        } else if (upscalerMode == VR_UPSCALE_NIS && m_psNis) {
+            passPS = m_psNis;
+        }
+
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             auto* p = static_cast<BlitParams*>(mapped.pData);
-            p->uMin = uMin;
-            p->vMin = vMin;
-            p->uSize = uSize;
-            p->vSize = vSize;
+            p->uMin = passU;
+            p->vMin = passV;
+            p->uSize = passUSz;
+            p->vSize = passVSz;
             p->vigStrength = vigStrength;
             p->vigInner = vigInner;
             p->vigOuter = vigOuter;
-            p->pad0 = 0.0f;
-            p->invSrcW = (srcW > 0u) ? (1.0f / static_cast<float>(srcW)) : 0.0f;
-            p->invSrcH = (srcH > 0u) ? (1.0f / static_cast<float>(srcH)) : 0.0f;
+            p->fadeBlack = std::clamp(fadeBlack, 0.0f, 1.0f);
+            p->invSrcW = (passSrcW > 0u) ? (1.0f / static_cast<float>(passSrcW)) : 0.0f;
+            p->invSrcH = (passSrcH > 0u) ? (1.0f / static_cast<float>(passSrcH)) : 0.0f;
             p->casStrength = std::clamp(casStrength, 0.0f, 1.0f);
             p->pad1 = 0.0f;
+            p->srcW = static_cast<float>(passSrcW);
+            p->srcH = static_cast<float>(passSrcH);
+            p->dstW = static_cast<float>(sc.width);
+            p->dstH = static_cast<float>(sc.height);
             m_d3d11Context->Unmap(m_cbParams, 0);
         }
 
@@ -2271,7 +3501,88 @@ bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResource
         m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
-        m_d3d11Context->PSSetShader(m_ps, nullptr, 0);
+        m_d3d11Context->PSSetShader(passPS, nullptr, 0);
+        m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
+
+        m_d3d11Context->PSSetShaderResources(0, 1, &passSrcSRV);
+        m_d3d11Context->PSSetSamplers(0, 1, &m_sampler);
+        m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+
+        m_d3d11Context->Draw(3, 0);
+    }
+
+    XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    m_xrReleaseSwapchainImage(sc.handle, &releaseInfo);
+    return true;
+}
+
+bool OpenXRManager::BlitRearMirrorToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
+                                              bool repositioning, float fadeBlack) {
+    if (!srcSRV || !m_psRearMirror || !m_vs || !m_cbParams) return false;
+
+    uint32_t imageIndex = 0;
+    XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (XR_FAILED(m_xrAcquireSwapchainImage(sc.handle, &acquireInfo, &imageIndex))) {
+        return false;
+    }
+
+    XrSwapchainImageWaitInfo waitImageInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    waitImageInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(m_xrWaitSwapchainImage(sc.handle, &waitImageInfo))) {
+        XrSwapchainImageReleaseInfo relInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        m_xrReleaseSwapchainImage(sc.handle, &relInfo);
+        return false;
+    }
+
+    {
+        D3D11StateBackup guard(m_d3d11Context);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            auto* p = static_cast<BlitParams*>(mapped.pData);
+            p->uMin = static_cast<float>(sc.width);
+            p->vMin = static_cast<float>(sc.height);
+            p->uSize = repositioning ? 1.0f : 0.0f;
+            p->vSize = 1.0f;
+            p->vigStrength = 0.0f;
+            p->vigInner = 0.0f;
+            p->vigOuter = 0.0f;
+            p->fadeBlack = std::clamp(fadeBlack, 0.0f, 1.0f);
+            p->invSrcW = 0.0f;
+            p->invSrcH = 0.0f;
+            p->casStrength = 0.0f;
+            p->pad1 = 0.0f;
+            p->srcW = static_cast<float>(sc.width);
+            p->srcH = static_cast<float>(sc.height);
+            p->dstW = static_cast<float>(sc.width);
+            p->dstH = static_cast<float>(sc.height);
+            m_d3d11Context->Unmap(m_cbParams, 0);
+        }
+
+        ID3D11RenderTargetView* rtv = sc.rtvs[imageIndex];
+        m_d3d11Context->OMSetRenderTargets(1, &rtv, nullptr);
+
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = 0.0f;
+        vp.TopLeftY = 0.0f;
+        vp.Width = static_cast<float>(sc.width);
+        vp.Height = static_cast<float>(sc.height);
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        m_d3d11Context->RSSetViewports(1, &vp);
+        m_d3d11Context->RSSetState(m_rsState);
+
+        const float bf[4] = { 0, 0, 0, 0 };
+        D3D11Hook::CallOriginalOMSetBlendState(m_d3d11Context, m_blendState, bf, 0xFFFFFFFFu);
+        m_d3d11Context->OMSetDepthStencilState(m_dsState, 0);
+
+        m_d3d11Context->IASetInputLayout(nullptr);
+        m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
+        m_d3d11Context->PSSetShader(m_psRearMirror, nullptr, 0);
         m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
         m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
         m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
@@ -2291,7 +3602,7 @@ bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResource
 bool OpenXRManager::BlitToSwapchain(OpenXRSwapchain& sc, ID3D11Texture2D* gameBackBuffer,
                                     float uMin, float vMin, float uSize, float vSize,
                                     float vigStrength, float vigInner, float vigOuter,
-                                    float casStrength) {
+                                    float casStrength, float fadeBlack) {
     D3D11_TEXTURE2D_DESC bbDesc{};
     gameBackBuffer->GetDesc(&bbDesc);
     if (!EnsureCopyTexture(bbDesc)) return false;
@@ -2303,7 +3614,7 @@ bool OpenXRManager::BlitToSwapchain(OpenXRSwapchain& sc, ID3D11Texture2D* gameBa
     }
 
     return BlitSRVToSwapchain(sc, m_copySRV, uMin, vMin, uSize, vSize, vigStrength, vigInner, vigOuter,
-                              casStrength, bbDesc.Width, bbDesc.Height);
+                              casStrength, bbDesc.Width, bbDesc.Height, fadeBlack);
 }
 
 bool OpenXRManager::EnsureMirrorTexture(const D3D11_TEXTURE2D_DESC& bbDesc, DXGI_FORMAT rtvFmt) {
@@ -2489,7 +3800,8 @@ bool OpenXRManager::BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResou
                                           float cursorU, float cursorV, bool cursorVisible,
                                           bool isOpaqueMode, bool isLaser,
                                           float uMin, float vMin, float uSize, float vSize,
-                                          bool slateBacking, bool deskGrabBar, bool isDragging) {
+                                          bool slateBacking, bool deskGrabBar, bool isDragging,
+                                          float fadeBlack) {
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     if (XR_FAILED(m_xrAcquireSwapchainImage(sc.handle, &acquireInfo, &imageIndex))) {
@@ -2525,7 +3837,7 @@ bool OpenXRManager::BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResou
             p->slateBacking = slateBacking ? 1.0f : 0.0f;
             p->deskGrabBar = deskGrabBar ? 1.0f : 0.0f;
             p->isDragging = isDragging ? 1.0f : 0.0f;
-            p->pad0 = 0.0f;
+            p->fadeBlack = std::clamp(fadeBlack, 0.0f, 1.0f);
             m_d3d11Context->Unmap(m_cbUiParams, 0);
         }
 
@@ -2568,6 +3880,208 @@ bool OpenXRManager::BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResou
     return true;
 }
 
+bool OpenXRManager::EnsureGpuPerfQueries() {
+    if (m_gpuQueriesFailed || !m_d3d11Device) return false;
+    if (m_gpuDisjointQ[0] && m_gpuStartQ[0] && m_gpuEndQ[0]) return true;
+
+    ReleaseGpuPerfQueries();
+    D3D11_QUERY_DESC qdDisjoint{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+    D3D11_QUERY_DESC qdStamp{ D3D11_QUERY_TIMESTAMP, 0 };
+    for (int i = 0; i < kGpuQueryRing; ++i) {
+        if (FAILED(m_d3d11Device->CreateQuery(&qdDisjoint, &m_gpuDisjointQ[i])) ||
+            FAILED(m_d3d11Device->CreateQuery(&qdStamp, &m_gpuStartQ[i])) ||
+            FAILED(m_d3d11Device->CreateQuery(&qdStamp, &m_gpuEndQ[i]))) {
+            LOG("WARNING: D3D11 GPU timestamp queries unavailable; disabling GPU ms telemetry");
+            ReleaseGpuPerfQueries();
+            m_gpuQueriesFailed = true;
+            return false;
+        }
+        m_gpuQueryIssued[i] = false;
+    }
+    m_gpuQueryWriteIdx = 0;
+    m_gpuActiveSlot = -1;
+    return true;
+}
+
+void OpenXRManager::ReleaseGpuPerfQueries() {
+    if (m_gpuActiveSlot >= 0 && m_d3d11Context && m_gpuActiveSlot < kGpuQueryRing) {
+        int s = m_gpuActiveSlot;
+        if (m_gpuEndQ[s]) m_d3d11Context->End(m_gpuEndQ[s]);
+        if (m_gpuDisjointQ[s]) m_d3d11Context->End(m_gpuDisjointQ[s]);
+    }
+    m_gpuActiveSlot = -1;
+    m_gpuQueryWriteIdx = 0;
+    for (int i = 0; i < kGpuQueryRing; ++i) {
+        m_gpuQueryIssued[i] = false;
+        if (m_gpuEndQ[i])      { m_gpuEndQ[i]->Release();      m_gpuEndQ[i] = nullptr; }
+        if (m_gpuStartQ[i])    { m_gpuStartQ[i]->Release();    m_gpuStartQ[i] = nullptr; }
+        if (m_gpuDisjointQ[i]) { m_gpuDisjointQ[i]->Release(); m_gpuDisjointQ[i] = nullptr; }
+    }
+}
+
+void OpenXRManager::BeginGpuFrameTiming() {
+    if (!m_d3d11Context || m_gpuQueriesFailed || m_gpuActiveSlot >= 0) return;
+    if (!EnsureGpuPerfQueries()) return;
+
+    const int slot = m_gpuQueryWriteIdx;
+    if (m_gpuQueryIssued[slot]) {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+        HRESULT hr = m_d3d11Context->GetData(
+            m_gpuDisjointQ[slot], &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) {
+            return;
+        }
+        m_gpuQueryIssued[slot] = false;
+    }
+
+    m_d3d11Context->Begin(m_gpuDisjointQ[slot]);
+    m_d3d11Context->End(m_gpuStartQ[slot]);
+    m_gpuActiveSlot = slot;
+}
+
+void OpenXRManager::EndAndPollGpuFrameTiming() {
+    if (!m_d3d11Context) return;
+    if (m_gpuActiveSlot >= 0 && m_gpuActiveSlot < kGpuQueryRing) {
+        const int s = m_gpuActiveSlot;
+        if (m_gpuEndQ[s]) m_d3d11Context->End(m_gpuEndQ[s]);
+        if (m_gpuDisjointQ[s]) m_d3d11Context->End(m_gpuDisjointQ[s]);
+        m_gpuActiveSlot = -1;
+        m_gpuQueryIssued[s] = true;
+        m_gpuQueryWriteIdx = (s + 1) % kGpuQueryRing;
+    }
+
+    for (int k = 0; k < kGpuQueryRing; ++k) {
+        const int idx = (m_gpuQueryWriteIdx + k) % kGpuQueryRing;
+        if (!m_gpuQueryIssued[idx] || !m_gpuDisjointQ[idx] || !m_gpuStartQ[idx] || !m_gpuEndQ[idx]) {
+            continue;
+        }
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+        HRESULT hrD = m_d3d11Context->GetData(
+            m_gpuDisjointQ[idx], &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hrD == S_FALSE) {
+            continue;
+        }
+        if (hrD != S_OK || disjoint.Disjoint || disjoint.Frequency == 0) {
+            m_gpuQueryIssued[idx] = false;
+            continue;
+        }
+
+        uint64_t t0 = 0, t1 = 0;
+        HRESULT hr0 = m_d3d11Context->GetData(m_gpuStartQ[idx], &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT hr1 = m_d3d11Context->GetData(m_gpuEndQ[idx], &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr0 == S_FALSE || hr1 == S_FALSE) {
+            continue;
+        }
+        m_gpuQueryIssued[idx] = false;
+        if (hr0 == S_OK && hr1 == S_OK && t1 >= t0) {
+            const double rawMs = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(disjoint.Frequency);
+            if (rawMs >= 0.05 && rawMs <= 200.0) {
+                const float gpuF = static_cast<float>(rawMs);
+                if (!m_gpuMsValid) {
+                    m_smoothedGpuMs = gpuF;
+                    m_gpuMsValid = true;
+                } else {
+                    m_smoothedGpuMs += (gpuF - m_smoothedGpuMs) * 0.12f;
+                }
+            }
+        }
+    }
+}
+
+void OpenXRManager::UpdatePerfTimingsOnSubmit() {
+    LARGE_INTEGER qpcNow{}, qpcFreq{};
+    QueryPerformanceCounter(&qpcNow);
+    QueryPerformanceFrequency(&qpcFreq);
+    if (qpcFreq.QuadPart <= 0) return;
+
+    if (m_perfLastFrameQpc.QuadPart != 0) {
+        const double dtMs = static_cast<double>(qpcNow.QuadPart - m_perfLastFrameQpc.QuadPart) * 1000.0 /
+                            static_cast<double>(qpcFreq.QuadPart);
+        const float clampedMs = std::clamp(static_cast<float>(dtMs), 1.0f, 250.0f);
+        if (m_smoothedFrameMs <= 0.01f) {
+            m_smoothedFrameMs = clampedMs;
+        } else {
+            m_smoothedFrameMs += (clampedMs - m_smoothedFrameMs) * 0.10f;
+        }
+        m_smoothedFps = (m_smoothedFrameMs > 0.1f) ? (1000.0f / m_smoothedFrameMs) : 0.0f;
+    }
+    m_perfLastFrameQpc = qpcNow;
+
+    if (m_perfFrameWorkStartQpc.QuadPart != 0) {
+        const int64_t postWaitTicks = (qpcNow.QuadPart > m_perfFrameWorkStartQpc.QuadPart)
+            ? (qpcNow.QuadPart - m_perfFrameWorkStartQpc.QuadPart) : 0LL;
+        const int64_t totalCpuTicks = m_perfPreWaitCpuTicks + postWaitTicks;
+        const double cpuMs = static_cast<double>(totalCpuTicks) * 1000.0 / static_cast<double>(qpcFreq.QuadPart);
+        const float clampedCpuMs = std::clamp(static_cast<float>(cpuMs), 0.1f, 200.0f);
+        if (m_smoothedCpuMs <= 0.01f) {
+            m_smoothedCpuMs = clampedCpuMs;
+        } else {
+            m_smoothedCpuMs += (clampedCpuMs - m_smoothedCpuMs) * 0.10f;
+        }
+    }
+
+    const float target = (m_targetFrameMs > 1.0f) ? m_targetFrameMs : 11.11f;
+    if (m_smoothedFrameMs > target * 1.15f) {
+        if (m_reprojStreak < 10) ++m_reprojStreak;
+        if (m_reprojStreak >= 4) m_isReprojecting = true;
+    } else {
+        if (m_reprojStreak > 0) --m_reprojStreak;
+        if (m_reprojStreak == 0) m_isReprojecting = false;
+    }
+}
+
+VRPerfMetrics OpenXRManager::BuildPerfMetrics(const VRConfig& cfg) const {
+    VRPerfMetrics pm{};
+    pm.fps = m_smoothedFps;
+    pm.frameMs = m_smoothedFrameMs;
+    pm.cpuMs = m_smoothedCpuMs;
+    pm.gpuMs = m_smoothedGpuMs;
+    pm.targetMs = m_targetFrameMs;
+    pm.gpuValid = m_gpuMsValid;
+    pm.dualEyeActive = (cfg.stereoMethod == VR_STEREO_DUAL_EYE) && GameHooks::IsDualEyeHookReady();
+    pm.reprojecting = m_isReprojecting;
+    return pm;
+}
+
+bool OpenXRManager::BuildPerfMonitorQuadLayer(const VRPerfMetrics& perf, bool ru, XrCompositionLayerQuad& outLayer) {
+    if (m_viewSpace == XR_NULL_HANDLE) return false;
+    if (!EnsureSwapchain(m_perfSwapchain, VRCockpitOverlay::kWidth, VRCockpitOverlay::kHeight, m_swapchainFormat)) {
+        return false;
+    }
+    uint32_t imgIdx = 0;
+    XrSwapchainImageAcquireInfo acq{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (XR_FAILED(m_xrAcquireSwapchainImage(m_perfSwapchain.handle, &acq, &imgIdx))) {
+        return false;
+    }
+    XrSwapchainImageWaitInfo wt{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wt.timeout = XR_INFINITE_DURATION;
+    bool rendered = false;
+    if (XR_SUCCEEDED(m_xrWaitSwapchainImage(m_perfSwapchain.handle, &wt))) {
+        rendered = VRCockpitOverlay::Get().RenderPerfMonitorToRTV(
+            m_perfSwapchain.rtvs[imgIdx], VRCockpitOverlay::kWidth, VRCockpitOverlay::kHeight,
+            IsSrgbFormat(m_swapchainFormat), perf, ru);
+    }
+    XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    m_xrReleaseSwapchainImage(m_perfSwapchain.handle, &rel);
+    if (!rendered) return false;
+
+    constexpr float kDeg2Rad = 0.0174532925f;
+    outLayer = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    outLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    outLayer.space = m_viewSpace;
+    outLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    outLayer.subImage.swapchain = m_perfSwapchain.handle;
+    outLayer.subImage.imageRect.offset = { 0, 0 };
+    outLayer.subImage.imageRect.extent = {
+        static_cast<int32_t>(VRCockpitOverlay::kWidth),
+        static_cast<int32_t>(VRCockpitOverlay::kHeight)
+    };
+    outLayer.pose.orientation = QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, 12.0f * kDeg2Rad);
+    outLayer.pose.position = { 0.0f, 0.27f, -0.94f };
+    outLayer.size = { 0.34f, 0.17f };
+    return true;
+}
+
 bool OpenXRManager::Initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (m_initialized.load()) return true;
     if (!device || !context) return false;
@@ -2595,6 +4109,11 @@ bool OpenXRManager::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
         VRSettingsUI::Get().AttachWindow(hwnd);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        m_perfStatsActive.store(GetVRConfig().showPerfStats, std::memory_order_relaxed);
+    }
+
     m_initialized.store(true, std::memory_order_release);
     LOG("OpenXRManager initialized successfully!");
     return true;
@@ -2602,6 +4121,9 @@ bool OpenXRManager::Initialize(ID3D11Device* device, ID3D11DeviceContext* contex
 
 void OpenXRManager::OnResizeBuffers() {
     ReleaseCopyTexture();
+    ReleaseDualLeftTexture();
+    ReleaseUpscaleTexture();
+    ReleaseDepthResources();
     ReleaseOverlayTextures();
     m_borderlessApplied = false;
     m_borderlessRecheckFrames = 120;
@@ -2634,6 +4156,10 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
         m_instance = XR_NULL_HANDLE;
     }
     m_systemId = XR_NULL_SYSTEM_ID;
+    m_extCompositionLayerDepth = false;
+    m_depthSwapchainFormat = DXGI_FORMAT_UNKNOWN;
+    m_depthRuntimeOk = true;
+    m_loggedFirstDepthSubmit = false;
 
     if (unloadRuntime) {
         if (m_runtimeModule) {
@@ -2648,6 +4174,12 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_sessionRunning.store(false, std::memory_order_release);
     m_sessionState = XR_SESSION_STATE_UNKNOWN;
     m_frameActive = false;
+    m_frameActiveAtomic.store(false, std::memory_order_release);
+    m_xrShouldRender.store(false, std::memory_order_release);
+    m_dualLeftWorldRendered.store(false, std::memory_order_release);
+    m_dualLeftCaptured.store(false, std::memory_order_release);
+    m_loggedFirstDualEye = false;
+    m_lastLoggedStereoMethod = -1;
     m_aerCaptured[0] = m_aerCaptured[1] = false;
     m_aerStaleCount = 0;
     m_aerHadUI = false;
@@ -2657,6 +4189,10 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_noWorldFrameCount = 0;
     m_endFrameFailCount = 0;
     m_lastLoggedVrMode = -1;
+    m_smHapticsSeqInited = false;
+    m_lastLoggedSmUiSuppress = -1;
+    m_pulseFreq[0] = m_pulseFreq[1] = 0.0f;
+    m_cue2Freq[0] = m_cue2Freq[1] = 0.0f;
     m_quadAnchorInitialized = false;
     m_quadAnchorPose = { {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -2.2f} };
     m_hasLastCursorPt = false;
@@ -2669,12 +4205,21 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_loggedWindowClientRect = false;
     m_modePollCounter = 0;
     m_prevInRaceForProfile = false;
+    m_prevInSmForProfile = false;
+    m_smUiQuadAnchored = false;
+    m_smUiQuadPose = {};
     m_prevHapticActive[0] = m_prevHapticActive[1] = false;
     m_pulseEndMs[0] = m_pulseEndMs[1] = 0;
     m_pulseAmp[0] = m_pulseAmp[1] = 0.0f;
     m_editorShowUiQuad = true;
     m_editorWasActive = false;
     m_prevEditorKind = EDITOR_NONE;
+    m_editorTriggerLatch[0] = m_editorTriggerLatch[1] = false;
+    m_laserTriggerLatch[0] = m_laserTriggerLatch[1] = false;
+    m_editorBtnLatchA = m_editorBtnLatchB = m_editorBtnLatchX = m_editorBtnLatchY = false;
+    m_editorBtnLatchMenu = m_editorBtnLatchL3 = m_editorBtnLatchR3 = false;
+    m_prevEditorForceFullUi = false;
+    m_editorClickBlockUntilMs = 0;
     m_editorDeskCustomPose = false;
     m_editorDeskDragging = false;
     m_activeEditorPanel = {};
@@ -2704,9 +4249,37 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_repositionMode.store(0, std::memory_order_relaxed);
     m_reposDragging = false;
     m_perfLastFrameQpc.QuadPart = 0;
+    m_perfAfterSubmitQpc.QuadPart = 0;
+    m_perfFrameWorkStartQpc.QuadPart = 0;
+    m_perfPreWaitCpuTicks = 0;
     m_smoothedFps = 0.0f;
     m_smoothedFrameMs = 0.0f;
+    m_smoothedCpuMs = 0.0f;
+    m_smoothedGpuMs = 0.0f;
+    m_gpuMsValid = false;
+    m_targetFrameMs = 11.11f;
+    m_reprojStreak = 0;
+    m_isReprojecting = false;
+    m_gpuQueriesFailed = false;
     m_vignetteAmount = 0.0f;
+    m_fadeAmount = 0.0f;
+    m_fadeHoldUntilMs = 0;
+    m_fadeLastQpc.QuadPart = 0;
+    m_prevFadeMode = -1;
+    m_prevFadeInRace = false;
+    m_prevFadeHudValid = false;
+    m_prevFadeRespawns = 0;
+    m_prevFadeRaceState = -1;
+    m_prevFadeCamValid = false;
+    {
+        std::lock_guard<std::mutex> lock(m_smMutex);
+        m_smInput = {};
+        m_smPendingTurnDeltaYaw = 0.0f;
+        m_smRecenterRequested = false;
+        m_smSnapTurnLatch = false;
+        m_smLastTurnQpc = 0;
+        m_smLastFireHapticMs = 0;
+    }
     ReleaseAllEditorInputs();
 
     {
@@ -2752,8 +4325,173 @@ bool OpenXRManager::GetEyeRenderData(uint32_t& outEyeIdx, XrPosef& outPose, XrFo
 }
 
 void OpenXRManager::NotifyEyeRendered(uint32_t eyeIdx) {
-    std::lock_guard<std::mutex> lock(m_poseMutex);
-    m_appliedEye = eyeIdx;
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        m_appliedEye = eyeIdx;
+    }
+    if (eyeIdx == 0u) {
+        m_dualLeftWorldRendered.store(true, std::memory_order_release);
+    }
+}
+
+bool OpenXRManager::ShouldUseDualEyeThisFrame() const {
+    return m_initialized.load(std::memory_order_relaxed) &&
+           m_sessionRunning.load(std::memory_order_relaxed) &&
+           m_stereoOverrideActive.load(std::memory_order_relaxed) &&
+           m_frameActiveAtomic.load(std::memory_order_acquire) &&
+           m_xrShouldRender.load(std::memory_order_acquire) &&
+           (GetStereoMethodAtomic().load(std::memory_order_relaxed) == VR_STEREO_DUAL_EYE) &&
+           GameHooks::IsDualEyeHookReady();
+}
+
+void OpenXRManager::BeginDualEyeFrame() {
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        m_targetEye = 0;
+        m_appliedEye = 0xFFFFFFFFu;
+    }
+    m_dualLeftWorldRendered.store(false, std::memory_order_release);
+    m_dualLeftCaptured.store(false, std::memory_order_release);
+    m_dualLeftDepthValid.store(false, std::memory_order_release);
+}
+
+bool OpenXRManager::WasDualEyeLeftWorldRendered() const {
+    return m_dualLeftWorldRendered.load(std::memory_order_acquire);
+}
+
+bool OpenXRManager::IsDualEyeLeftCaptured() const {
+    return m_dualLeftCaptured.load(std::memory_order_acquire);
+}
+
+bool OpenXRManager::CaptureDualEyeLeftFromBackBuffer() {
+    if (!m_d3d11Device || !m_d3d11Context) return false;
+    IDXGISwapChain* sc = m_gameSwapChain.load(std::memory_order_acquire);
+    if (!sc) return false;
+
+    ID3D11Texture2D* bbTex = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bbTex))) || !bbTex) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC bbDesc{};
+    bbTex->GetDesc(&bbDesc);
+    if (bbDesc.Width == 0 || bbDesc.Height == 0 || !EnsureDualLeftTexture(bbDesc)) {
+        bbTex->Release();
+        return false;
+    }
+
+    if (bbDesc.SampleDesc.Count > 1u) {
+        m_d3d11Context->ResolveSubresource(m_dualLeftTex, 0, bbTex, 0, bbDesc.Format);
+    } else {
+        m_d3d11Context->CopyResource(m_dualLeftTex, bbTex);
+    }
+    bbTex->Release();
+
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        m_dualLeftView = m_latchedViews[0];
+    }
+
+    bool wantDepth = false;
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        wantDepth = GetVRConfig().enableXrDepthSubmit;
+    }
+    if (wantDepth && IsDepthLayerSupported() &&
+        EnsureDualLeftDepthTexture(bbDesc.Width, bbDesc.Height)) {
+        float nZ = 0.03f, fZ = 50000.0f;
+        if (ResolveSceneDepthToRTV(m_dualLeftDepthRTV, bbDesc.Width, bbDesc.Height, nZ, fZ)) {
+            m_dualLeftDepthNearZ = nZ;
+            m_dualLeftDepthFarZ = fZ;
+            m_dualLeftDepthValid.store(true, std::memory_order_release);
+        } else {
+            m_dualLeftDepthValid.store(false, std::memory_order_release);
+        }
+    } else {
+        m_dualLeftDepthValid.store(false, std::memory_order_release);
+    }
+
+    m_dualLeftCaptured.store(true, std::memory_order_release);
+    return true;
+}
+
+bool OpenXRManager::FinishDualEyeLeftPass() {
+    if (!m_dualLeftWorldRendered.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!m_dualLeftCaptured.load(std::memory_order_acquire)) {
+        CaptureDualEyeLeftFromBackBuffer();
+    }
+    if (!m_dualLeftCaptured.load(std::memory_order_acquire)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        m_targetEye = 1;
+        m_appliedEye = 0xFFFFFFFFu;
+    }
+    return true;
+}
+
+bool OpenXRManager::ShouldRenderRearMirrorThisFrame() {
+    if (!m_initialized.load(std::memory_order_acquire) ||
+        !m_stereoOverrideActive.load(std::memory_order_acquire) ||
+        !m_frameActiveAtomic.load(std::memory_order_acquire) ||
+        !m_xrShouldRender.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (GameHooks::IsInstalled() && GameHooks::IsTabletopDioramaActive()) {
+        return false;
+    }
+    bool enabled = false;
+    bool cockpitOnly = false;
+    int preset = 0;
+    int div = 2;
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        const VRConfig& cfg = GetVRConfig();
+        enabled = cfg.enableRearviewMirror;
+        cockpitOnly = cfg.cockpitOnlyWheelAndHud;
+        preset = cfg.presetIndex;
+        div = std::clamp(cfg.rearMirrorRefreshDiv, 1, 3);
+    }
+    const bool reposMirror = (m_repositionMode.load(std::memory_order_relaxed) == REPOS_MODE_MIRROR);
+    if (!enabled && !reposMirror) return false;
+    if (cockpitOnly && !IsCockpitCameraPreset(preset) && !reposMirror) return false;
+
+    const uint32_t c = m_rearMirrorFrameCounter.fetch_add(1, std::memory_order_relaxed);
+    return ((c % static_cast<uint32_t>(div)) == 0u) ||
+           !m_rearMirrorHasFrame.load(std::memory_order_acquire);
+}
+
+bool OpenXRManager::CaptureRearMirrorFromBackBuffer() {
+    if (!m_d3d11Device || !m_d3d11Context) return false;
+    IDXGISwapChain* sc = m_gameSwapChain.load(std::memory_order_acquire);
+    if (!sc) return false;
+
+    ID3D11Texture2D* bbTex = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bbTex))) || !bbTex) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC bbDesc{};
+    bbTex->GetDesc(&bbDesc);
+    if (bbDesc.Width == 0 || bbDesc.Height == 0 ||
+        !EnsureCopyTexture(bbDesc) || !EnsureRearMirrorTexture()) {
+        bbTex->Release();
+        return false;
+    }
+
+    if (bbDesc.SampleDesc.Count > 1u) {
+        m_d3d11Context->ResolveSubresource(m_copyTex, 0, bbTex, 0, bbDesc.Format);
+    } else {
+        m_d3d11Context->CopyResource(m_copyTex, bbTex);
+    }
+    bbTex->Release();
+
+    BlitSRVToRTV(m_rearMirrorRTV, m_copySRV, kRearMirrorW, kRearMirrorH);
+    m_rearMirrorHasFrame.store(true, std::memory_order_release);
+    return true;
 }
 
 void OpenXRManager::UpdateMenuCameraFrustum(float tanLeft, float tanRight, float tanBottom, float tanTop) {
@@ -2912,6 +4650,12 @@ void OpenXRManager::RecenterAll() {
     m_reposDragging = false;
     m_editorDeskCustomPose = false;
     m_editorDeskDragging = false;
+    m_smUiQuadAnchored = false;
+    {
+        std::lock_guard<std::mutex> lock(m_smMutex);
+        m_smRecenterRequested = true;
+        m_smPendingTurnDeltaYaw = 0.0f;
+    }
     {
         std::lock_guard<std::mutex> lock(m_editorMutex);
         m_pendingEditorCamDelta.resetPan = true;
@@ -2946,7 +4690,7 @@ void OpenXRManager::AnchorSettingsQuadToHead() {
     m_settingsQuadValid = true;
 }
 
-void OpenXRManager::UpdateSettingsMenuVRPointer(float trigL, float trigR) {
+void OpenXRManager::UpdateSettingsMenuVRPointer(float trigL, float trigR, float scrollStickY) {
     m_laserHitValid = false;
     if (!m_actionsInitialized || m_sessionState != XR_SESSION_STATE_FOCUSED || !m_settingsQuadValid) {
         for (int h = 0; h < 2; ++h) {
@@ -2955,11 +4699,11 @@ void OpenXRManager::UpdateSettingsMenuVRPointer(float trigL, float trigR) {
             m_ctrlVisuals[h].laserDist = 0.0f;
         }
         VRSettingsUI::Get().ClearVRPointer();
-        FlushHaptics(false);
+        FlushHaptics(false, false);
         return;
     }
 
-    constexpr float kPanelW = 1.15f;
+    constexpr float kPanelW = 1.22f;
     constexpr float kPanelH = kPanelW * (static_cast<float>(VRSettingsUI::kHeight) / static_cast<float>(VRSettingsUI::kWidth));
     const XrVector3f qCenter = m_settingsQuadPose.position;
     const XrVector3f qRight  = RotateVecXR(m_settingsQuadPose.orientation, { 1.0f, 0.0f, 0.0f });
@@ -3043,17 +4787,22 @@ void OpenXRManager::UpdateSettingsMenuVRPointer(float trigL, float trigR) {
     bool hapticClick = false;
     bool hapticHover = false;
     const bool stillOpen = VRSettingsUI::Get().UpdateVRPointer(
-        hitValid[curHand], hitU[curHand], hitV[curHand], trigEff, hapticClick, hapticHover);
+        hitValid[curHand], hitU[curHand], hitV[curHand], trigEff, hapticClick, hapticHover, scrollStickY);
     if (!stillOpen) {
         ReleaseAllEditorInputs();
         ReleaseLaserMouseIfHeld();
+        m_editorTriggerLatch[0] = true;
+        m_editorTriggerLatch[1] = true;
+        m_laserTriggerLatch[0] = true;
+        m_laserTriggerLatch[1] = true;
+        m_editorClickBlockUntilMs = (std::max)(m_editorClickBlockUntilMs, GetTickCount64() + 250);
     }
     if (hapticClick) {
         TriggerHapticPulse(curHand, 0.35f, 18);
     } else if (hapticHover) {
         TriggerHapticPulse(curHand, 0.14f, 10);
     }
-    FlushHaptics(false);
+    FlushHaptics(false, false);
 }
 
 void OpenXRManager::ReleaseLaserMouseIfHeld() {
@@ -3399,6 +5148,7 @@ void OpenXRManager::ReleaseAllEditorInputs() {
     m_editorWorldWakeFrames = 0;
     m_editorDeskDragging = false;
     m_editorCenterDialogActive = false;
+    m_prevEditorForceFullUi = false;
     m_prevEditorBtnA = false;
     m_prevEditorBtnB = false;
     m_prevEditorBtnX = false;
@@ -3468,6 +5218,27 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
     const float trigs[2] = { trigL, trigR };
     const bool grips[2] = { gripL, gripR };
     PainterCommand pCmd{};
+
+    if (m_prevEditorForceFullUi && !forceFullUi) {
+        ReleaseLaserMouseIfHeld();
+        m_editorTriggerLatch[0] = true;
+        m_editorTriggerLatch[1] = true;
+        m_editorClickBlockUntilMs = (std::max)(m_editorClickBlockUntilMs, now + 250);
+    }
+    m_prevEditorForceFullUi = forceFullUi;
+
+    for (int h = 0; h < 2; ++h) {
+        if (trigs[h] < 0.25f) {
+            m_editorTriggerLatch[h] = false;
+        }
+    }
+    if (!btnA)    m_editorBtnLatchA = false;
+    if (!btnB)    m_editorBtnLatchB = false;
+    if (!btnX)    m_editorBtnLatchX = false;
+    if (!btnY)    m_editorBtnLatchY = false;
+    if (!btnMenu) m_editorBtnLatchMenu = false;
+    if (!btnL3)   m_editorBtnLatchL3 = false;
+    if (!btnR3)   m_editorBtnLatchR3 = false;
 
     // Update ongoing Desk Console grab-and-drag before raycasting
     if (panel.isDeskMode && m_editorDeskDragging) {
@@ -3580,6 +5351,9 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
     const int offHand = 1 - curHand;
     const float tr = trigs[curHand];
     const float trOff = trigs[offHand];
+    const bool clickGuardActive = (now < m_editorClickBlockUntilMs);
+    const bool curTrigAllowed = !clickGuardActive && !m_editorTriggerLatch[curHand];
+    const bool offTrigAllowed = !clickGuardActive && !m_editorTriggerLatch[offHand];
 
     // Grab-to-move Desk Console when squeezing Grip on fresh edge while pointing at Desk panel
     if (panel.isDeskMode && !m_editorDeskDragging && uiQuadVisible && hitQuad[curHand] &&
@@ -3674,7 +5448,7 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
             m_laserU = hitU[curHand];
             m_laserV = hitV[curHand];
 
-            const bool clickEdge = (!m_laserMouseDown && tr > 0.65f);
+            const bool clickEdge = curTrigAllowed && (!m_laserMouseDown && tr > 0.65f);
             const bool movedEnough = !m_hasPrevLaserUV ||
                                      std::fabs(m_laserU - m_prevLaserU) > 0.0008f ||
                                      std::fabs(m_laserV - m_prevLaserV) > 0.0008f;
@@ -3728,7 +5502,7 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
                 SendKeyVK(VK_SHIFT, false);
                 m_editorShiftKeyDown = false;
             }
-            if (trOff > 0.60f && !m_prevEditorOffTrigDown) {
+            if (offTrigAllowed && trOff > 0.60f && !m_prevEditorOffTrigDown) {
                 if (gripL) {
                     pCmd.resetRoll = true;
                     pCmd.hasCommand = true;
@@ -3739,11 +5513,11 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
                     TriggerHapticPulse(offHand, 0.28f, 16);
                 }
             }
-            if (trOff > 0.60f) m_prevEditorOffTrigDown = true;
-            else if (trOff < 0.35f) m_prevEditorOffTrigDown = false;
+            if (offTrigAllowed && trOff > 0.60f) m_prevEditorOffTrigDown = true;
+            else if (trOff < 0.35f || !offTrigAllowed) m_prevEditorOffTrigDown = false;
         } else {
             m_prevEditorOffTrigDown = false;
-            if (trOff > 0.55f) {
+            if (offTrigAllowed && trOff > 0.55f) {
                 if (kind == EDITOR_MAP) {
                     if (m_editorShiftKeyDown) {
                         SendKeyVK(VK_SHIFT, false);
@@ -3765,7 +5539,7 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
                         TriggerHapticPulse(offHand, 0.30f, 15);
                     }
                 }
-            } else if (trOff < 0.35f) {
+            } else if (trOff < 0.35f || !offTrigAllowed) {
                 if (m_editorDeleteKeyDown) {
                     SendKeyVK('X', false);
                     m_editorDeleteKeyDown = false;
@@ -3777,8 +5551,8 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
             }
         }
 
-        const bool worldClickEdge = (!m_prevEditorWorldDown && tr > 0.65f);
-        const bool rmbClickEdge = (btnB && !m_prevEditorBtnB);
+        const bool worldClickEdge = curTrigAllowed && (!m_prevEditorWorldDown && tr > 0.65f);
+        const bool rmbClickEdge = !clickGuardActive && !m_editorBtnLatchB && (btnB && !m_prevEditorBtnB);
         bool aimMoved = !m_hasPrevWorldAim;
         XrVector3f curAimPos{};
         XrVector3f curAimFwd{};
@@ -4045,9 +5819,17 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
     }
 
     // 4) Editor Controller Buttons
-    const bool triggerBtnA = deferBtnAToRelease
+    const bool allowBtnA    = !clickGuardActive && !m_editorBtnLatchA;
+    const bool allowBtnB    = !clickGuardActive && !m_editorBtnLatchB;
+    const bool allowBtnX    = !clickGuardActive && !m_editorBtnLatchX;
+    const bool allowBtnY    = !clickGuardActive && !m_editorBtnLatchY;
+    const bool allowBtnMenu = !clickGuardActive && !m_editorBtnLatchMenu;
+    const bool allowBtnL3   = !clickGuardActive && !m_editorBtnLatchL3;
+    const bool allowBtnR3   = !clickGuardActive && !m_editorBtnLatchR3;
+
+    const bool triggerBtnA = allowBtnA && (deferBtnAToRelease
         ? (!btnA && m_prevEditorBtnA && !btnAConsumedByMenu)
-        : (btnA && !m_prevEditorBtnA);
+        : (btnA && !m_prevEditorBtnA));
     if (kind == EDITOR_PAINTER) {
         if (!forceFullUi && triggerBtnA) {
             pCmd.toggleSymmetry = true;
@@ -4059,13 +5841,13 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
                 SendMouseRightButton(false);
                 m_editorRmbDown = false;
             }
-            if (btnB && !m_prevEditorBtnB) {
+            if (allowBtnB && btnB && !m_prevEditorBtnB) {
                 pCmd.toggleEyedropper = true;
                 pCmd.hasCommand = true;
                 TriggerHapticPulse(1, 0.30f, 18);
             }
         } else {
-            if (btnB && !m_editorRmbDown) {
+            if (allowBtnB && btnB && !m_editorRmbDown) {
                 SendMouseRightButton(true);
                 m_editorRmbDown = true;
                 TriggerHapticPulse(1, 0.25f, 15);
@@ -4074,12 +5856,12 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
                 m_editorRmbDown = false;
             }
         }
-        if (btnX && !m_prevEditorBtnX) {
+        if (allowBtnX && btnX && !m_prevEditorBtnX) {
             pCmd.undo = true;
             pCmd.hasCommand = true;
             TriggerHapticPulse(0, 0.35f, 20);
         }
-        if (btnY && !m_prevEditorBtnY) {
+        if (allowBtnY && btnY && !m_prevEditorBtnY) {
             pCmd.redo = true;
             pCmd.hasCommand = true;
             TriggerHapticPulse(0, 0.35f, 20);
@@ -4089,7 +5871,7 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
             SendKeyTapVK(VK_SPACE); // Rotate block 90 deg (Map) / Test / Action
             TriggerHapticPulse(1, 0.35f, 20);
         }
-        if (btnB && !m_editorRmbDown) {
+        if (allowBtnB && btnB && !m_prevEditorBtnB && !m_editorRmbDown) {
             SendMouseRightButton(true);
             m_editorRmbDown = true;
             TriggerHapticPulse(1, 0.25f, 15);
@@ -4097,28 +5879,28 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
             SendMouseRightButton(false);
             m_editorRmbDown = false;
         }
-        if (btnX && !m_prevEditorBtnX) {
+        if (allowBtnX && btnX && !m_prevEditorBtnX) {
             SendCtrlKeyTap('Z'); // Undo
             TriggerHapticPulse(0, 0.35f, 20);
         }
-        if (btnY && !m_prevEditorBtnY) {
+        if (allowBtnY && btnY && !m_prevEditorBtnY) {
             SendCtrlKeyTap('Y'); // Redo
             TriggerHapticPulse(0, 0.35f, 20);
         }
     }
-    const bool triggerBtnMenu = deferBtnMenuToRelease
+    const bool triggerBtnMenu = allowBtnMenu && (deferBtnMenuToRelease
         ? (!btnMenu && m_prevEditorBtnMenu && !btnMenuConsumedByMenu)
-        : (btnMenu && !m_prevEditorBtnMenu);
+        : (btnMenu && !m_prevEditorBtnMenu));
     if (triggerBtnMenu) {
         SendKeyTapVK(VK_ESCAPE);
         TriggerHapticPulse(0, 0.35f, 20);
     }
-    if (btnL3 && !m_prevEditorBtnL3) {
+    if (allowBtnL3 && btnL3 && !m_prevEditorBtnL3) {
         RecenterAll();
         TriggerHapticPulse(0, 0.45f, 35);
         LOG("Editor VR Controller L3: Recentered VR pose & Editor UI");
     }
-    if (btnR3 && !m_prevEditorBtnR3) {
+    if (allowBtnR3 && btnR3 && !m_prevEditorBtnR3) {
         int newMode = EDITOR_UI_WRIST;
         {
             std::lock_guard<std::mutex> lock(GetVRConfigMutex());
@@ -4169,28 +5951,30 @@ void OpenXRManager::UpdateEditorControls(EditorKind kind, bool hasModalMenus, bo
         m_pendingPainterCmd.hasCommand = true;
     }
 
-    m_prevEditorBtnA    = btnA;
-    m_prevEditorBtnB    = btnB;
-    m_prevEditorBtnX    = btnX;
-    m_prevEditorBtnY    = btnY;
-    m_prevEditorBtnMenu = btnMenu;
-    m_prevEditorBtnL3   = btnL3;
-    m_prevEditorBtnR3   = btnR3;
+    m_prevEditorBtnA    = allowBtnA && btnA;
+    m_prevEditorBtnB    = allowBtnB && btnB;
+    m_prevEditorBtnX    = allowBtnX && btnX;
+    m_prevEditorBtnY    = allowBtnY && btnY;
+    m_prevEditorBtnMenu = allowBtnMenu && btnMenu;
+    m_prevEditorBtnL3   = allowBtnL3 && btnL3;
+    m_prevEditorBtnR3   = allowBtnR3 && btnR3;
 }
 
-void OpenXRManager::TriggerHapticPulse(int hand, float amplitude, int durationMs) {
+void OpenXRManager::TriggerHapticPulse(int hand, float amplitude, int durationMs, float freqHz) {
     if (hand < 0 || hand > 1) return;
     ULONGLONG now = GetTickCount64();
     m_pulseAmp[hand] = std::clamp(amplitude, 0.0f, 1.0f);
+    m_pulseFreq[hand] = (freqHz > 1.0f) ? freqHz : 0.0f;
     m_pulseEndMs[hand] = now + static_cast<ULONGLONG>((std::max)(durationMs, 10));
 }
 
-void OpenXRManager::TriggerDelayedHapticCue(int hand, ULONGLONG delayMs, float amplitude, int durationMs) {
+void OpenXRManager::TriggerDelayedHapticCue(int hand, ULONGLONG delayMs, float amplitude, int durationMs, float freqHz) {
     if (hand < 0 || hand > 1) return;
     const ULONGLONG now = GetTickCount64();
     m_cue2StartMs[hand] = now + delayMs;
     m_cue2EndMs[hand]   = m_cue2StartMs[hand] + static_cast<ULONGLONG>((std::max)(durationMs, 10));
     m_cue2Amp[hand]     = std::clamp(amplitude, 0.0f, 1.0f);
+    m_cue2Freq[hand]    = (freqHz > 1.0f) ? freqHz : 0.0f;
 }
 
 bool OpenXRManager::IsVrDrivingActive(ULONGLONG now) const {
@@ -4259,10 +6043,24 @@ void OpenXRManager::PollNonVrDriveInputs(bool inRace, bool settingsOpen) {
     }
 }
 
-XrPosef OpenXRManager::ComputeHudPanelPose(const VRConfig& cfg, int panelIdx) const {
+static XrPosef ComputeLocalAnchoredPanelPose(const HudPanelPose& p, bool hasRec,
+                                             const XrVector3f& rPos, float rYaw) {
     constexpr float kDeg2Rad = 0.0174532925f;
+    const XrVector3f effPos = hasRec ? rPos : XrVector3f{ 0.0f, 0.0f, 0.0f };
+    const float effYaw = hasRec ? rYaw : 0.0f;
+    const XrQuaternionf rYawQ{ 0.0f, std::sin(0.5f * effYaw), 0.0f, std::cos(0.5f * effYaw) };
+    const XrVector3f rotated = RotateVecXR(rYawQ, { p.offX, p.offY, p.offZ });
+    const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
+        QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, p.yawDeg * kDeg2Rad),
+        QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, p.pitchDeg * kDeg2Rad)));
+    XrPosef out{};
+    out.position = { effPos.x + rotated.x, effPos.y + rotated.y, effPos.z + rotated.z };
+    out.orientation = NormalizeQuatXR(MulQuatXR(rYawQ, localQ));
+    return out;
+}
+
+XrPosef OpenXRManager::ComputeHudPanelPose(const VRConfig& cfg, int panelIdx) const {
     const int idx = std::clamp(panelIdx, 0, HUD_PANEL_COUNT - 1);
-    const HudPanelPose& p = cfg.hudPanels[idx];
     XrVector3f rPos{};
     float rYaw = 0.0f;
     bool hasRec = false;
@@ -4272,20 +6070,92 @@ XrPosef OpenXRManager::ComputeHudPanelPose(const VRConfig& cfg, int panelIdx) co
         rPos = m_recenterPos;
         rYaw = m_recenterYaw;
     }
-    if (!hasRec) {
-        rPos = { 0.0f, 0.0f, 0.0f };
-        rYaw = 0.0f;
+    return ComputeLocalAnchoredPanelPose(cfg.hudPanels[idx], hasRec, rPos, rYaw);
+}
+
+XrPosef OpenXRManager::ComputeMirrorPose(const VRConfig& cfg) const {
+    XrVector3f rPos{};
+    float rYaw = 0.0f;
+    bool hasRec = false;
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        hasRec = m_hasRecentered;
+        rPos = m_recenterPos;
+        rYaw = m_recenterYaw;
     }
-    const XrQuaternionf rYawQ{ 0.0f, std::sin(0.5f * rYaw), 0.0f, std::cos(0.5f * rYaw) };
-    const XrVector3f off{ p.offX, p.offY, p.offZ };
-    const XrVector3f rotated = RotateVecXR(rYawQ, off);
+    return ComputeLocalAnchoredPanelPose(cfg.mirrorPose, hasRec, rPos, rYaw);
+}
+
+bool OpenXRManager::GetSmHudAnchorFrame(int anchorMode, XrPosef& outFrame, bool& outIsViewSpace) const {
+    outIsViewSpace = false;
+    outFrame = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    if (anchorMode == SM_HUD_ANCHOR_LEFT_WRIST || anchorMode == SM_HUD_ANCHOR_RIGHT_HAND) {
+        const int hand = (anchorMode == SM_HUD_ANCHOR_LEFT_WRIST) ? 0 : 1;
+        if (m_ctrlVisuals[hand].aimValid || m_ctrlVisuals[hand].valid) {
+            outFrame = m_ctrlVisuals[hand].aimValid ? m_ctrlVisuals[hand].aimPose : m_ctrlVisuals[hand].gripPose;
+            outFrame.orientation = NormalizeQuatXR(outFrame.orientation);
+            return true;
+        }
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_poseMutex);
+    if (m_hasValidPose) {
+        outFrame.orientation = NormalizeQuatXR(m_headQuat);
+        outFrame.position = m_headPos;
+        return true;
+    }
+    return false;
+}
+
+XrPosef OpenXRManager::ComputeSmHudPanelPose(const VRConfig& cfg, int panelIdx, bool forceLocalSpace, bool& outUseViewSpace) const {
+    constexpr float kDeg2Rad = 0.0174532925f;
+    const int idx = std::clamp(panelIdx, 0, SM_HUD_PANEL_COUNT - 1);
+    const int anchor = std::clamp(cfg.smHudPanelAnchor[idx], 0, SM_HUD_ANCHOR_COUNT - 1);
+    const HudPanelPose hp = ClampSmHudPanelPose(cfg.smHudPanels[idx], anchor);
     const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
-        QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, p.yawDeg * kDeg2Rad),
-        QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, p.pitchDeg * kDeg2Rad)));
-    XrPosef out{};
-    out.position = { rPos.x + rotated.x, rPos.y + rotated.y, rPos.z + rotated.z };
-    out.orientation = NormalizeQuatXR(MulQuatXR(rYawQ, localQ));
-    return out;
+        QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, hp.yawDeg * kDeg2Rad),
+        QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, hp.pitchDeg * kDeg2Rad)));
+
+    if (anchor == SM_HUD_ANCHOR_LEFT_WRIST || anchor == SM_HUD_ANCHOR_RIGHT_HAND) {
+        XrPosef handFrame{};
+        bool dummy = false;
+        if (GetSmHudAnchorFrame(anchor, handFrame, dummy)) {
+            outUseViewSpace = false;
+            const XrVector3f off = RotateVecXR(handFrame.orientation, { hp.offX, hp.offY, hp.offZ });
+            XrPosef out{};
+            out.position = { handFrame.position.x + off.x, handFrame.position.y + off.y, handFrame.position.z + off.z };
+            out.orientation = NormalizeQuatXR(MulQuatXR(handFrame.orientation, localQ));
+            return out;
+        }
+        // Fallback when controller is not tracked (e.g. keyboard+mouse player)
+        const HudPanelPose fb = GetDefaultSmHudPanelPose(idx, SM_HUD_ANCHOR_HEAD);
+        const XrQuaternionf fbQ = NormalizeQuatXR(MulQuatXR(
+            QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, fb.yawDeg * kDeg2Rad),
+            QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, fb.pitchDeg * kDeg2Rad)));
+        if (!forceLocalSpace && m_viewSpace != XR_NULL_HANDLE) {
+            outUseViewSpace = true;
+            return { fbQ, { fb.offX, fb.offY, fb.offZ } };
+        }
+        XrPosef headFrame{};
+        GetSmHudAnchorFrame(SM_HUD_ANCHOR_HEAD, headFrame, dummy);
+        outUseViewSpace = false;
+        const XrVector3f off = RotateVecXR(headFrame.orientation, { fb.offX, fb.offY, fb.offZ });
+        return { NormalizeQuatXR(MulQuatXR(headFrame.orientation, fbQ)),
+                 { headFrame.position.x + off.x, headFrame.position.y + off.y, headFrame.position.z + off.z } };
+    }
+
+    if (!forceLocalSpace && m_viewSpace != XR_NULL_HANDLE) {
+        outUseViewSpace = true;
+        return { localQ, { hp.offX, hp.offY, hp.offZ } };
+    }
+
+    XrPosef headFrame{};
+    bool dummy = false;
+    GetSmHudAnchorFrame(SM_HUD_ANCHOR_HEAD, headFrame, dummy);
+    outUseViewSpace = false;
+    const XrVector3f off = RotateVecXR(headFrame.orientation, { hp.offX, hp.offY, hp.offZ });
+    return { NormalizeQuatXR(MulQuatXR(headFrame.orientation, localQ)),
+             { headFrame.position.x + off.x, headFrame.position.y + off.y, headFrame.position.z + off.z } };
 }
 
 XrPosef OpenXRManager::ComputeAirWheelPose(const VRConfig& cfg) const {
@@ -4371,6 +6241,9 @@ void OpenXRManager::UpdateAirSteeringWheel(float dt, bool gripL, bool gripR, flo
             } else {
                 if (gripPressEdge && nearRim[h]) {
                     m_airWheelGrabbed[h] = true;
+                    if (radial > 0.02f) {
+                        m_airWheelHandRimAngle[h] = std::atan2(ly[h], lx[h]) + m_airWheelAngleRad;
+                    }
                     TriggerHapticPulse(h, 0.28f, 15);
                 } else if (nearRim[h] && !m_airWheelPrevNear[h]) {
                     TriggerHapticPulse(h, 0.15f, 10);
@@ -4384,6 +6257,9 @@ void OpenXRManager::UpdateAirSteeringWheel(float dt, bool gripL, bool gripR, flo
             } else {
                 if (gripHeld[h] && nearRim[h]) {
                     m_airWheelGrabbed[h] = true;
+                    if (radial > 0.02f) {
+                        m_airWheelHandRimAngle[h] = std::atan2(ly[h], lx[h]) + m_airWheelAngleRad;
+                    }
                     TriggerHapticPulse(h, 0.28f, 15);
                 } else if (nearRim[h] && !m_airWheelPrevNear[h]) {
                     TriggerHapticPulse(h, 0.15f, 10);
@@ -4475,21 +6351,36 @@ void OpenXRManager::UpdateAirSteeringWheel(float dt, bool gripL, bool gripR, flo
     m_wheelVisual.rpmRatio = tel.valid ? std::clamp((tel.engineRpm - 900.0f) / 8100.0f, 0.0f, 1.0f) : 0.0f;
     m_wheelVisual.showLedStrip = cfg.airWheelLedStrip;
     m_wheelVisual.isTurbo = tel.valid && tel.isTurbo;
+    m_wheelVisual.showHands = cfg.airWheelShowHands;
+    m_wheelVisual.handRimAngle[0] = m_airWheelHandRimAngle[0];
+    m_wheelVisual.handRimAngle[1] = m_airWheelHandRimAngle[1];
+    m_wheelVisual.handPitchDeg = cfg.airWheelHandPitchDeg;
+    m_wheelVisual.handYawDeg = cfg.airWheelHandYawDeg;
+    m_wheelVisual.handRollDeg = cfg.airWheelHandRollDeg;
 }
 
-void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR, float trigL, float trigR,
+void OpenXRManager::UpdateRepositionControls(bool inRace, bool inShootMania, bool gripL, bool gripR, float trigL, float trigR,
                                              float stickRY, bool btnX, bool btnB, bool btnMenu) {
     constexpr float kDeg2Rad = 0.0174532925f;
     constexpr float kRad2Deg = 57.2957795f;
     const int mode = m_repositionMode.load(std::memory_order_acquire);
-    if (mode < 1 || mode > REPOS_MODE_WHEEL || !inRace) {
+    const bool isSmHud = (mode >= REPOS_MODE_SM_HUD_BASE && mode <= REPOS_MODE_SM_HUD_END);
+    const bool validModeCtx = isSmHud ? inShootMania : inRace;
+    if (mode < 1 || mode > REPOS_MODE_SM_HUD_END || !validModeCtx) {
         m_repositionMode.store(0, std::memory_order_release);
         m_reposDragging = false;
+        if (m_reposDirty) {
+            SaveVRConfig();
+            m_reposDirty = false;
+            LOG("Flushed Grab-to-Place pose on mode exit");
+        }
         return;
     }
 
     const bool isWheel = (mode == REPOS_MODE_WHEEL);
+    const bool isMirror = (mode == REPOS_MODE_MIRROR);
     const int panelIdx = std::clamp(mode - 1, 0, HUD_PANEL_COUNT - 1);
+    const int smPanelIdx = std::clamp(mode - REPOS_MODE_SM_HUD_BASE, 0, SM_HUD_PANEL_COUNT - 1);
 
     const ULONGLONG now = GetTickCount64();
     float dt = 0.011f;
@@ -4511,6 +6402,44 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
 
     const bool grips[2] = { gripL, gripR };
     auto savePoseToConfig = [&](const XrPosef& pose, float sizeDelta) {
+        if (isSmHud) {
+            int anchor = SM_HUD_ANCHOR_HEAD;
+            {
+                std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+                anchor = std::clamp(GetVRConfig().smHudPanelAnchor[smPanelIdx], 0, SM_HUD_ANCHOR_COUNT - 1);
+            }
+            XrPosef parentPose{};
+            bool dummyView = false;
+            if (!GetSmHudAnchorFrame(anchor, parentPose, dummyView)) {
+                parentPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+            }
+            const XrQuaternionf invParentQ = ConjQuatXR(NormalizeQuatXR(parentPose.orientation));
+            const XrVector3f relPos = RotateVecXR(invParentQ, {
+                pose.position.x - parentPose.position.x,
+                pose.position.y - parentPose.position.y,
+                pose.position.z - parentPose.position.z
+            });
+            const XrQuaternionf relQ = NormalizeQuatXR(MulQuatXR(invParentQ, NormalizeQuatXR(pose.orientation)));
+            const XrVector3f fwd = RotateVecXR(relQ, { 0.0f, 0.0f, -1.0f });
+            const float pitchDeg = std::asin(std::clamp(fwd.y, -0.98f, 0.98f)) * kRad2Deg;
+            const float yawDeg = std::atan2(-fwd.x, -fwd.z) * kRad2Deg;
+
+            std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+            VRConfig& cfg = GetVRConfig();
+            HudPanelPose& hp = cfg.smHudPanels[smPanelIdx];
+            hp.offX = relPos.x;
+            hp.offY = relPos.y;
+            hp.offZ = relPos.z;
+            hp.pitchDeg = pitchDeg;
+            hp.yawDeg = yawDeg;
+            if (std::fabs(sizeDelta) > 1e-4f) {
+                hp.width += sizeDelta;
+            }
+            hp = ClampSmHudPanelPose(hp, anchor);
+            m_reposDirty = true;
+            return;
+        }
+
         XrVector3f rPos{};
         float rYaw = 0.0f;
         bool hasRec = false;
@@ -4535,7 +6464,7 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
 
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         VRConfig& cfg = GetVRConfig();
-        if (!isWheel) {
+        if (!isWheel && !isMirror) {
             HudPanelPose& hp = cfg.hudPanels[panelIdx];
             hp.offX = relPos.x;
             hp.offY = relPos.y;
@@ -4545,7 +6474,18 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
             if (std::fabs(sizeDelta) > 1e-4f) {
                 hp.width += sizeDelta;
             }
-            ClampHudPanelPose(hp);
+            hp = ClampHudPanelPose(hp);
+        } else if (isMirror) {
+            HudPanelPose& mp = cfg.mirrorPose;
+            mp.offX = relPos.x;
+            mp.offY = relPos.y;
+            mp.offZ = relPos.z;
+            mp.pitchDeg = pitchDeg;
+            mp.yawDeg = yawDeg;
+            if (std::fabs(sizeDelta) > 1e-4f) {
+                mp.width += sizeDelta;
+            }
+            mp = ClampMirrorPose(mp);
         } else {
             cfg.wheelOffX = std::clamp(relPos.x, -0.8f, 0.8f);
             cfg.wheelOffY = std::clamp(relPos.y, -0.8f, 0.4f);
@@ -4556,7 +6496,18 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
             }
         }
         SyncActiveProfileFromConfigUnlocked(cfg);
+        m_reposDirty = true;
     };
+
+    float reposSizeScale = 0.25f;
+    int smAnchorNow = SM_HUD_ANCHOR_HEAD;
+    if (isWheel) {
+        reposSizeScale = 0.08f;
+    } else if (isSmHud) {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        smAnchorNow = std::clamp(GetVRConfig().smHudPanelAnchor[smPanelIdx], 0, SM_HUD_ANCHOR_COUNT - 1);
+        reposSizeScale = (smAnchorNow == SM_HUD_ANCHOR_HEAD) ? 0.25f : 0.14f;
+    }
 
     if (m_reposDragging) {
         const int dh = m_reposDragHand;
@@ -4568,18 +6519,32 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
             m_reposLivePose.orientation = NormalizeQuatXR(MulQuatXR(curQ, m_reposDragRelOri));
 
             if (btnX && !m_prevReposBtnX) {
-                float rYaw = 0.0f;
-                {
-                    std::lock_guard<std::mutex> lock(m_poseMutex);
-                    rYaw = m_hasRecentered ? m_recenterYaw : 0.0f;
+                if (isSmHud) {
+                    XrPosef parentPose{};
+                    bool dummyView = false;
+                    if (!GetSmHudAnchorFrame(smAnchorNow, parentPose, dummyView)) {
+                        parentPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+                    }
+                    const HudPanelPose defPose = GetDefaultSmHudPanelPose(smPanelIdx, smAnchorNow);
+                    const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
+                        QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, defPose.yawDeg * kDeg2Rad),
+                        QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, defPose.pitchDeg * kDeg2Rad)));
+                    m_reposLivePose.orientation = NormalizeQuatXR(MulQuatXR(NormalizeQuatXR(parentPose.orientation), localQ));
+                } else {
+                    float rYaw = 0.0f;
+                    {
+                        std::lock_guard<std::mutex> lock(m_poseMutex);
+                        rYaw = m_hasRecentered ? m_recenterYaw : 0.0f;
+                    }
+                    const XrQuaternionf rYawQ{ 0.0f, std::sin(0.5f * rYaw), 0.0f, std::cos(0.5f * rYaw) };
+                    const HudPanelPose defPose = isMirror ? GetDefaultMirrorPose() : GetDefaultHudPanelPose(panelIdx);
+                    const float uprightPitchDeg = isWheel ? -22.0f : defPose.pitchDeg;
+                    const float uprightYawDeg = isWheel ? 0.0f : defPose.yawDeg;
+                    const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
+                        QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, uprightYawDeg * kDeg2Rad),
+                        QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, uprightPitchDeg * kDeg2Rad)));
+                    m_reposLivePose.orientation = NormalizeQuatXR(MulQuatXR(rYawQ, localQ));
                 }
-                const XrQuaternionf rYawQ{ 0.0f, std::sin(0.5f * rYaw), 0.0f, std::cos(0.5f * rYaw) };
-                const float uprightPitchDeg = isWheel ? -22.0f : GetDefaultHudPanelPose(panelIdx).pitchDeg;
-                const float uprightYawDeg = isWheel ? 0.0f : GetDefaultHudPanelPose(panelIdx).yawDeg;
-                const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
-                    QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, uprightYawDeg * kDeg2Rad),
-                    QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, uprightPitchDeg * kDeg2Rad)));
-                m_reposLivePose.orientation = NormalizeQuatXR(MulQuatXR(rYawQ, localQ));
                 const XrQuaternionf invH = ConjQuatXR(curQ);
                 m_reposDragRelOri = NormalizeQuatXR(MulQuatXR(invH, m_reposLivePose.orientation));
                 TriggerHapticPulse(dh, 0.30f, 15);
@@ -4587,17 +6552,29 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
 
             float sizeDelta = 0.0f;
             if (std::fabs(stickRY) > 0.15f) {
-                sizeDelta = stickRY * dt * (isWheel ? 0.08f : 0.25f);
+                sizeDelta = stickRY * dt * reposSizeScale;
             }
             savePoseToConfig(m_reposLivePose, sizeDelta);
         } else {
             m_reposDragging = false;
             savePoseToConfig(m_reposLivePose, 0.0f);
             SaveVRConfig();
+            m_reposDirty = false;
             TriggerHapticPulse((dh >= 0 && dh <= 1) ? dh : 1, 0.35f, 18);
-            LOG("Saved Grab-to-Place pose (%s)", isWheel ? "Air Wheel" : "Race HUD Panel");
+            LOG("Saved Grab-to-Place pose (%s)",
+                isSmHud ? "ShootMania HUD Panel"
+                        : (isWheel ? "Air Wheel" : (isMirror ? "Rearview Mirror" : "Race HUD Panel")));
         }
     } else {
+        if (isSmHud) {
+            VRConfig cfgTmp;
+            {
+                std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+                cfgTmp = GetVRConfig();
+            }
+            bool dummyView = false;
+            m_reposLivePose = ComputeSmHudPanelPose(cfgTmp, smPanelIdx, true, dummyView);
+        }
         for (int h = 0; h < 2; ++h) {
             if (grips[h] && !m_prevReposGrip[h] && (m_ctrlVisuals[h].valid || m_ctrlVisuals[h].aimValid)) {
                 const XrPosef& hPose = m_ctrlVisuals[h].valid ? m_ctrlVisuals[h].gripPose : m_ctrlVisuals[h].aimPose;
@@ -4615,7 +6592,7 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
             }
         }
         if (std::fabs(stickRY) > 0.15f) {
-            savePoseToConfig(m_reposLivePose, stickRY * dt * (isWheel ? 0.08f : 0.25f));
+            savePoseToConfig(m_reposLivePose, stickRY * dt * reposSizeScale);
         }
     }
 
@@ -4641,12 +6618,14 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
         m_wheelVisual.rpmRatio = 0.0f;
         m_wheelVisual.showLedStrip = cfg.airWheelLedStrip;
         m_wheelVisual.isTurbo = false;
+        m_wheelVisual.showHands = false;
     } else {
         m_wheelVisual.visible = false;
     }
 
     if (exitRequested) {
         SaveVRConfig();
+        m_reposDirty = false;
         m_repositionMode.store(0, std::memory_order_release);
         m_reposDragging = false;
         m_wheelVisual.visible = false;
@@ -4656,23 +6635,257 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool gripL, bool gripR
     }
 }
 
-void OpenXRManager::FlushHaptics(bool inRace) {
+void OpenXRManager::UpdateTabletopReplayControls(bool gripL, bool gripR, float stickLX, float stickLY,
+                                                 float stickRX, float stickRY, bool btnX, bool btnB, float deadzone) {
+    constexpr float kPi = 3.14159265358979323846f;
+    auto wrapPi = [&](float d) -> float {
+        while (d > kPi)  d -= 2.0f * kPi;
+        while (d < -kPi) d += 2.0f * kPi;
+        return d;
+    };
+
+    const ULONGLONG now = GetTickCount64();
+    float dt = 0.011f;
+    if (m_lastTabletopMs != 0 && now >= m_lastTabletopMs) {
+        dt = std::clamp(static_cast<float>(now - m_lastTabletopMs) / 1000.0f, 0.001f, 0.05f);
+    }
+    m_lastTabletopMs = now;
+
+    float rYaw = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        rYaw = m_hasRecentered ? m_recenterYaw : 0.0f;
+    }
+    const XrQuaternionf invYawQ = ConjQuatXR({ 0.0f, std::sin(0.5f * rYaw), 0.0f, std::cos(0.5f * rYaw) });
+
+    TabletopCameraDelta delta{};
+    if (btnB && !m_prevTabletopBtnB) {
+        delta.toggleCockpitView = true;
+        delta.hasInput = true;
+        TriggerHapticPulse(1, 0.28f, 16);
+    }
+    if (btnX && !m_prevTabletopBtnX) {
+        delta.resetPose = true;
+        delta.hasInput = true;
+        TriggerHapticPulse(0, 0.25f, 16);
+        TriggerHapticPulse(1, 0.25f, 16);
+    }
+    m_prevTabletopBtnX = btnX;
+    m_prevTabletopBtnB = btnB;
+
+    const bool valid0 = m_ctrlVisuals[0].valid || m_ctrlVisuals[0].aimValid;
+    const bool valid1 = m_ctrlVisuals[1].valid || m_ctrlVisuals[1].aimValid;
+    const XrVector3f p0 = valid0
+        ? (m_ctrlVisuals[0].valid ? m_ctrlVisuals[0].gripPose.position : m_ctrlVisuals[0].aimPose.position)
+        : XrVector3f{ 0.0f, 0.0f, 0.0f };
+    const XrVector3f p1 = valid1
+        ? (m_ctrlVisuals[1].valid ? m_ctrlVisuals[1].gripPose.position : m_ctrlVisuals[1].aimPose.position)
+        : XrVector3f{ 0.0f, 0.0f, 0.0f };
+
+    if (gripL && gripR && valid0 && valid1) {
+        const XrVector3f rel0 = RotateVecXR(invYawQ, p0);
+        const XrVector3f rel1 = RotateVecXR(invYawQ, p1);
+        const float dx = rel1.x - rel0.x;
+        const float dy = rel1.y - rel0.y;
+        const float dz = rel1.z - rel0.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float hLenSq = dx * dx + dz * dz;
+        const float yaw = (hLenSq > 0.0009f) ? std::atan2(-dz, dx) : m_prevTabletopPinchYaw;
+
+        if (m_prevTabletopPinch && m_prevTabletopPinchDist > 0.04f && dist > 0.04f) {
+            delta.scaleMul *= std::clamp(m_prevTabletopPinchDist / dist, 0.78f, 1.28f);
+            if (hLenSq > 0.0009f) {
+                delta.yawDelta += std::clamp(wrapPi(yaw - m_prevTabletopPinchYaw), -0.35f, 0.35f);
+            }
+            delta.hasInput = true;
+        }
+        m_prevTabletopPinch = true;
+        m_prevTabletopPinchDist = dist;
+        m_prevTabletopPinchYaw = yaw;
+        m_prevTabletopGrip[0] = false;
+        m_prevTabletopGrip[1] = false;
+    } else {
+        m_prevTabletopPinch = false;
+        const bool grips[2] = { gripL && valid0, gripR && valid1 };
+        const XrVector3f pts[2] = { p0, p1 };
+        for (int h = 0; h < 2; ++h) {
+            if (grips[h]) {
+                if (m_prevTabletopGrip[h]) {
+                    const XrVector3f dLocal{
+                        pts[h].x - m_prevTabletopGripPos[h].x,
+                        pts[h].y - m_prevTabletopGripPos[h].y,
+                        pts[h].z - m_prevTabletopGripPos[h].z
+                    };
+                    const XrVector3f dViewer = RotateVecXR(invYawQ, dLocal);
+                    delta.panX -= dViewer.x;
+                    delta.panY -= dViewer.y;
+                    delta.panZ -= dViewer.z;
+                    delta.hasInput = true;
+                }
+                m_prevTabletopGrip[h] = true;
+                m_prevTabletopGripPos[h] = pts[h];
+            } else {
+                m_prevTabletopGrip[h] = false;
+            }
+        }
+    }
+
+    const float lx = ApplyDeadzone(stickLX, deadzone);
+    const float ly = ApplyDeadzone(stickLY, deadzone);
+    const float rx = ApplyDeadzone(stickRX, deadzone);
+    const float ry = ApplyDeadzone(stickRY, deadzone);
+    if (std::fabs(lx) > 0.001f || std::fabs(ly) > 0.001f) {
+        delta.panX += lx * dt * 0.90f;
+        delta.panZ -= ly * dt * 0.90f;
+        delta.hasInput = true;
+    }
+    if (std::fabs(rx) > 0.001f) {
+        delta.yawDelta += rx * dt * 1.85f;
+        delta.hasInput = true;
+    }
+    if (std::fabs(ry) > 0.001f) {
+        delta.pitchDelta += ry * dt * 1.45f;
+        delta.hasInput = true;
+    }
+
+    if (delta.hasInput && GameHooks::IsInstalled()) {
+        GameHooks::ApplyTabletopCameraDelta(delta);
+    }
+}
+
+void OpenXRManager::FlushHaptics(bool inRace, bool inShootMania) {
     if (!m_actionsInitialized || !m_xrApplyHapticFeedback || m_actHaptic == XR_NULL_HANDLE) return;
 
     ULONGLONG now = GetTickCount64();
     float vib[2] = { 0.0f, 0.0f };
+    float vibFreq[2] = { 0.0f, 0.0f };
 
     bool enableDrivingHaptics = true;
     float drivingHapticsStrength = 0.75f;
+    float ffbSurfaceGain = 1.0f;
+    float ffbDriftGain = 1.0f;
+    float ffbImpactGain = 1.0f;
+    float ffbShiftTurboGain = 1.0f;
     bool airWheelFfb = true;
     int driveSteerMode = VR_STEER_THUMBSTICK;
+
+    bool smEnableCombatHaptics = true;
+    float smCombatHapticsStrength = 0.85f;
+    bool smEnableJetpackHitHaptics = true;
+    int smBindShoot = SM_BTN_RT;
+    int smBindAction = SM_BTN_LT;
     {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         const VRConfig& cfg = GetVRConfig();
         enableDrivingHaptics = cfg.enableDrivingHaptics;
         drivingHapticsStrength = std::clamp(cfg.drivingHapticsStrength, 0.0f, 1.50f);
+        ffbSurfaceGain = std::clamp(cfg.ffbSurfaceGain, 0.0f, 2.0f);
+        ffbDriftGain = std::clamp(cfg.ffbDriftGain, 0.0f, 2.0f);
+        ffbImpactGain = std::clamp(cfg.ffbImpactGain, 0.0f, 2.0f);
+        ffbShiftTurboGain = std::clamp(cfg.ffbShiftTurboGain, 0.0f, 2.0f);
         airWheelFfb = cfg.airWheelFfb;
         driveSteerMode = cfg.driveSteerMode;
+        smEnableCombatHaptics = cfg.smEnableCombatHaptics;
+        smCombatHapticsStrength = std::clamp(cfg.smCombatHapticsStrength, 0.0f, 1.50f);
+        smEnableJetpackHitHaptics = cfg.smEnableJetpackHitHaptics;
+        smBindShoot = cfg.smBindShoot;
+        smBindAction = cfg.smBindAction;
+    }
+
+    auto bindHandSide = [](int bind, int fallback) -> int {
+        switch (bind) {
+            case SM_BTN_LT:
+            case SM_BTN_LGRIP:
+            case SM_BTN_X:
+            case SM_BTN_Y:
+            case SM_BTN_L3:
+                return 0;
+            case SM_BTN_RT:
+            case SM_BTN_RGRIP:
+            case SM_BTN_A:
+            case SM_BTN_B:
+            case SM_BTN_R3:
+                return 1;
+            default:
+                return fallback;
+        }
+    };
+
+    if (!inShootMania) {
+        m_smHapticsSeqInited = false;
+    } else if (GameHooks::IsInstalled()) {
+        ShootManiaHudData smHud{};
+        if (GameHooks::GetShootManiaHudData(smHud) && smHud.valid) {
+            if (!m_smHapticsSeqInited) {
+                m_smPrevShotSeq = smHud.shotEventSeq;
+                m_smPrevHitTakenSeq = smHud.hitTakenEventSeq;
+                m_smPrevHitInflictedSeq = smHud.hitInflictedEventSeq;
+                m_smPrevElimSeq = smHud.elimEventSeq;
+                m_smHapticsSeqInited = true;
+            } else if (smEnableCombatHaptics && smCombatHapticsStrength > 0.01f) {
+                const float str = smCombatHapticsStrength;
+                const int fireHand = bindHandSide(smBindShoot, 1);
+                const int offFireHand = 1 - fireHand;
+                const int actHand = bindHandSide(smBindAction, 0);
+
+                if (smHud.shotEventSeq != m_smPrevShotSeq) {
+                    m_smPrevShotSeq = smHud.shotEventSeq;
+                    switch (smHud.lastShotWeapon) {
+                        case SM_WPN_LASER:
+                            TriggerHapticPulse(fireHand, std::clamp(0.92f * str, 0.0f, 1.0f), 70, 240.0f);
+                            TriggerDelayedHapticCue(fireHand, 75, std::clamp(0.35f * str, 0.0f, 1.0f), 30, 300.0f);
+                            TriggerHapticPulse(offFireHand, std::clamp(0.22f * str, 0.0f, 1.0f), 40, 180.0f);
+                            break;
+                        case SM_WPN_ROCKET:
+                            TriggerHapticPulse(fireHand, std::clamp(0.78f * str, 0.0f, 1.0f), 55, 110.0f);
+                            break;
+                        case SM_WPN_NUCLEUS:
+                            TriggerHapticPulse(fireHand, std::clamp(0.95f * str, 0.0f, 1.0f), 110, 75.0f);
+                            TriggerHapticPulse(offFireHand, std::clamp(0.28f * str, 0.0f, 1.0f), 75, 70.0f);
+                            break;
+                        case SM_WPN_ARROW:
+                            TriggerHapticPulse(fireHand, std::clamp(0.52f * str, 0.0f, 1.0f), 32, 280.0f);
+                            break;
+                        default:
+                            TriggerHapticPulse(fireHand, std::clamp(0.74f * str, 0.0f, 1.0f), 60, 140.0f);
+                            break;
+                    }
+                }
+
+                if (smEnableJetpackHitHaptics) {
+                    if (smHud.hitTakenEventSeq != m_smPrevHitTakenSeq) {
+                        m_smPrevHitTakenSeq = smHud.hitTakenEventSeq;
+                        const float hitAmp = std::clamp((0.75f + 0.0025f * static_cast<float>(smHud.lastDamageTakenDelta)) * str, 0.35f, 1.0f);
+                        TriggerHapticPulse(0, hitAmp, 115, 65.0f);
+                        TriggerHapticPulse(1, hitAmp, 115, 65.0f);
+                    }
+                    if (smHud.elimEventSeq != m_smPrevElimSeq) {
+                        m_smPrevElimSeq = smHud.elimEventSeq;
+                        TriggerHapticPulse(fireHand, std::clamp(0.58f * str, 0.0f, 1.0f), 40, 260.0f);
+                        TriggerDelayedHapticCue(fireHand, 65, std::clamp(0.45f * str, 0.0f, 1.0f), 38, 290.0f);
+                    } else if (smHud.hitInflictedEventSeq != m_smPrevHitInflictedSeq) {
+                        m_smPrevHitInflictedSeq = smHud.hitInflictedEventSeq;
+                        TriggerHapticPulse(fireHand, std::clamp(0.38f * str, 0.0f, 1.0f), 24, 300.0f);
+                    }
+                    if (smHud.isUsingStamina) {
+                        const float jetAmp = std::clamp((0.16f + 0.07f * std::sin(static_cast<float>(now) * 0.07f)) * str, 0.0f, 1.0f);
+                        vib[actHand] = (std::max)(vib[actHand], jetAmp);
+                        vibFreq[actHand] = 85.0f;
+                        vib[1 - actHand] = (std::max)(vib[1 - actHand], jetAmp * 0.45f);
+                        vibFreq[1 - actHand] = 85.0f;
+                    }
+                } else {
+                    m_smPrevHitTakenSeq = smHud.hitTakenEventSeq;
+                    m_smPrevHitInflictedSeq = smHud.hitInflictedEventSeq;
+                    m_smPrevElimSeq = smHud.elimEventSeq;
+                }
+            } else {
+                m_smPrevShotSeq = smHud.shotEventSeq;
+                m_smPrevHitTakenSeq = smHud.hitTakenEventSeq;
+                m_smPrevHitInflictedSeq = smHud.hitInflictedEventSeq;
+                m_smPrevElimSeq = smHud.elimEventSeq;
+            }
+        }
     }
 
     const bool vrDriveActive = inRace && (m_repositionMode.load(std::memory_order_relaxed) == 0) && IsVrDrivingActive(now);
@@ -4698,13 +6911,13 @@ void OpenXRManager::FlushHaptics(bool inRace) {
                 if (tel.offRoadSurface && tel.wheelsContact > 0 && tel.displaySpeedKmh > 15) {
                     float spdRatio = std::clamp(static_cast<float>(tel.displaySpeedKmh) / 160.0f, 0.15f, 1.0f);
                     float texOsc = 0.72f + 0.28f * std::sin(static_cast<float>(now) * 0.055f);
-                    float offAmp = (0.09f + 0.17f * spdRatio) * texOsc;
+                    float offAmp = (0.09f + 0.17f * spdRatio) * texOsc * ffbSurfaceGain;
                     procL = (std::max)(procL, offAmp);
                     procR = (std::max)(procR, offAmp);
                 }
 
                 if ((tel.wheelsSkidding >= 2 || tel.isSliding) && tel.wheelsContact > 0 && tel.displaySpeedKmh > 15) {
-                    float slipAmp = std::clamp(0.12f + tel.maxWheelSlip * 0.30f, 0.12f, 0.42f);
+                    float slipAmp = std::clamp(0.12f + tel.maxWheelSlip * 0.30f, 0.12f, 0.42f) * ffbDriftGain;
                     float sb = std::clamp(tel.inputSteer, -1.0f, 1.0f);
                     procL = (std::max)(procL, slipAmp * (1.0f - 0.18f * sb));
                     procR = (std::max)(procR, slipAmp * (1.0f + 0.18f * sb));
@@ -4712,8 +6925,14 @@ void OpenXRManager::FlushHaptics(bool inRace) {
 
                 if (tel.lastShiftMs != 0 && (now >= tel.lastShiftMs) && ((now - tel.lastShiftMs) < 42ULL) &&
                     tel.displaySpeedKmh > 25) {
-                    procL = (std::max)(procL, 0.28f);
-                    procR = (std::max)(procR, 0.28f);
+                    const float shiftAmp = 0.28f * ffbShiftTurboGain;
+                    procL = (std::max)(procL, shiftAmp);
+                    procR = (std::max)(procR, shiftAmp);
+                }
+                if (tel.isTurbo && tel.wheelsContact > 0 && tel.displaySpeedKmh > 30) {
+                    const float turboAmp = (0.14f + 0.06f * std::sin(static_cast<float>(now) * 0.08f)) * ffbShiftTurboGain;
+                    procL = (std::max)(procL, turboAmp);
+                    procR = (std::max)(procR, turboAmp);
                 }
 
                 float thud = 0.0f;
@@ -4724,8 +6943,9 @@ void OpenXRManager::FlushHaptics(bool inRace) {
                     thud = (std::max)(thud, std::clamp(0.32f + tel.lastImpactStrength * 0.50f, 0.32f, 0.85f));
                 }
                 if (thud > 0.0f) {
-                    procL = (std::max)(procL, thud);
-                    procR = (std::max)(procR, thud);
+                    const float gThud = thud * ffbImpactGain;
+                    procL = (std::max)(procL, gThud);
+                    procR = (std::max)(procR, gThud);
                 }
 
                 vib[0] = std::clamp((std::max)(vib[0] * drivingHapticsStrength, procL * drivingHapticsStrength), 0.0f, 1.0f);
@@ -4736,14 +6956,21 @@ void OpenXRManager::FlushHaptics(bool inRace) {
             }
         }
 
-        // Independent Air Steering Wheel Pseudo-FFB (cornering load + slip scrub + offroad, 0 when airborne)
+        // Independent Air Steering Wheel Pseudo-FFB (cornering load + slip scrub + offroad + shift/turbo + impacts)
         if (inRace && airWheelFfb && wheelGrabbed && haveTel && tel.wheelsContact > 0 && tel.displaySpeedKmh > 8) {
             const float spdFactor = std::clamp(static_cast<float>(tel.displaySpeedKmh) / 140.0f, 0.0f, 1.0f);
-            const float load = std::fabs(tel.inputSteer) * spdFactor * 0.22f;
-            const float scrub = std::clamp(tel.maxWheelSlip, 0.0f, 1.0f) * 0.35f;
-            const float chatter = tel.offRoadSurface ? (0.12f + 0.06f * std::sin(static_cast<float>(now) * 0.06f)) : 0.0f;
+            const float load = std::fabs(tel.inputSteer) * spdFactor * 0.22f * ffbSurfaceGain;
+            const float scrub = std::clamp(tel.maxWheelSlip, 0.0f, 1.0f) * 0.35f * ffbDriftGain;
+            const float chatter = tel.offRoadSurface
+                ? (0.12f + 0.06f * std::sin(static_cast<float>(now) * 0.06f)) * ffbSurfaceGain : 0.0f;
+            const float turboHum = tel.isTurbo ? (0.10f * ffbShiftTurboGain) : 0.0f;
+            float impactSpike = 0.0f;
+            if ((tel.lastLandMs != 0 && (now >= tel.lastLandMs) && ((now - tel.lastLandMs) < 60ULL)) ||
+                (tel.lastImpactMs != 0 && (now >= tel.lastImpactMs) && ((now - tel.lastImpactMs) < 65ULL))) {
+                impactSpike = 0.35f * ffbImpactGain;
+            }
             const float ffbGain = (std::max)(drivingHapticsStrength, 0.45f);
-            const float ffb = std::clamp((load + scrub + chatter) * ffbGain, 0.0f, 0.72f);
+            const float ffb = std::clamp((load + scrub + chatter + turboHum + impactSpike) * ffbGain, 0.0f, 0.85f);
             for (int h = 0; h < 2; ++h) {
                 if (m_airWheelGrabbed[h]) {
                     vib[h] = (std::max)(vib[h], ffb);
@@ -4754,11 +6981,14 @@ void OpenXRManager::FlushHaptics(bool inRace) {
 
     for (int h = 0; h < 2; ++h) {
         float amp = vib[h];
-        if (now < m_pulseEndMs[h]) {
-            amp = (std::max)(amp, m_pulseAmp[h]);
+        float freqHz = vibFreq[h];
+        if (now < m_pulseEndMs[h] && m_pulseAmp[h] >= amp) {
+            amp = m_pulseAmp[h];
+            freqHz = m_pulseFreq[h];
         }
-        if (now >= m_cue2StartMs[h] && now < m_cue2EndMs[h]) {
-            amp = (std::max)(amp, m_cue2Amp[h]);
+        if (now >= m_cue2StartMs[h] && now < m_cue2EndMs[h] && m_cue2Amp[h] >= amp) {
+            amp = m_cue2Amp[h];
+            freqHz = m_cue2Freq[h];
         }
         if (amp > 0.02f) {
             XrHapticActionInfo hInfo{ XR_TYPE_HAPTIC_ACTION_INFO };
@@ -4766,7 +6996,7 @@ void OpenXRManager::FlushHaptics(bool inRace) {
             hInfo.subactionPath = m_handPaths[h];
             XrHapticVibration hVib{ XR_TYPE_HAPTIC_VIBRATION };
             hVib.duration = 40 * 1000000LL; // 40ms
-            hVib.frequency = XR_FREQUENCY_UNSPECIFIED;
+            hVib.frequency = (freqHz > 1.0f) ? freqHz : XR_FREQUENCY_UNSPECIFIED;
             hVib.amplitude = std::clamp(amp, 0.0f, 1.0f);
             m_xrApplyHapticFeedback(m_session, &hInfo, reinterpret_cast<const XrHapticBaseHeader*>(&hVib));
             m_prevHapticActive[h] = true;
@@ -4776,12 +7006,13 @@ void OpenXRManager::FlushHaptics(bool inRace) {
     }
 }
 
-void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH) {
+void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH) {
     VRConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         cfgCopy = GetVRConfig();
     }
+    m_perfStatsActive.store(cfgCopy.showPerfStats, std::memory_order_relaxed);
     const bool enableCtrl = cfgCopy.enableControllers;
     const bool enableEdVR = cfgCopy.enableEditorVR;
     const float deadzone = std::clamp(cfgCopy.stickDeadzone, 0.0f, 0.35f);
@@ -4790,17 +7021,71 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
     const int ctrlBindPreset = cfgCopy.ctrlBindPreset;
     const int ctrlBindHandedness = cfgCopy.ctrlBindHandedness;
     const bool cockpitRestrictedOut = cfgCopy.cockpitOnlyWheelAndHud && !IsCockpitCameraPreset(cfgCopy.presetIndex);
+    const bool inSpectatorReplay = inRace && !quadInteractive && GameHooks::IsInstalled() && GameHooks::IsSpectatorOrReplay();
+    const bool inTabletop = inSpectatorReplay && GameHooks::IsTabletopDioramaActive();
 
     bool settingsOpen = VRSettingsUI::Get().IsOpen();
-    const EditorKind edKind = (!inRace && enableEdVR && GameHooks::IsInstalled() &&
+    const EditorKind edKind = (!inRace && !inShootMania && enableEdVR && GameHooks::IsInstalled() &&
                                m_stereoOverrideActive.load(std::memory_order_relaxed))
         ? GameHooks::GetEditorKind() : EDITOR_NONE;
     const bool inEditor = (edKind != EDITOR_NONE);
     const bool hasModalMenus = inEditor && GameHooks::HasActiveMenus();
 
-    if ((m_editorWasActive && !inEditor) || (inEditor && edKind != m_prevEditorKind)) {
+    auto updateHmdOnlySmInput = [&]() {
+        ShootManiaVRInput smIn{};
+        if (inShootMania && !quadInteractive && !settingsOpen && !inEditor &&
+            m_sessionState == XR_SESSION_STATE_FOCUSED) {
+            XrVector3f hPos{ 0.0f, 0.0f, 0.0f };
+            XrQuaternionf hq{ 0.0f, 0.0f, 0.0f, 1.0f };
+            XrVector3f rPos{ 0.0f, 0.0f, 0.0f };
+            float rYaw = 0.0f;
+            bool validPose = false;
+            {
+                std::lock_guard<std::mutex> lock(m_poseMutex);
+                validPose = m_hasValidPose;
+                hPos = m_headPos;
+                hq = m_headQuat;
+                rPos = m_recenterPos;
+                rYaw = m_recenterYaw;
+            }
+            if (validPose) {
+                smIn.allowHmdPose = true;
+                smIn.hmdPoseLocal = { hq, hPos };
+                smIn.recenterPosLocal = rPos;
+                smIn.recenterYawRad = rYaw;
+                ComputeRecenteredYawPitchXR(hq, rYaw, smIn.hmdYawRad, smIn.hmdPitchRad);
+            }
+        }
+        std::lock_guard<std::mutex> lock(m_smMutex);
+        m_smInput = smIn;
+        m_smSnapTurnLatch = false;
+        m_smLastTurnQpc = 0;
+    };
+
+    const bool enteringEditor = (!m_editorWasActive && inEditor) || (inEditor && edKind != m_prevEditorKind);
+    const bool leavingEditor  = (m_editorWasActive && !inEditor);
+    if (enteringEditor || leavingEditor) {
         ReleaseAllEditorInputs();
         m_editorShowUiQuad = true;
+        if (enteringEditor) {
+            m_editorTriggerLatch[0] = true;
+            m_editorTriggerLatch[1] = true;
+            m_editorBtnLatchA    = true;
+            m_editorBtnLatchB    = true;
+            m_editorBtnLatchX    = true;
+            m_editorBtnLatchY    = true;
+            m_editorBtnLatchMenu = true;
+            m_editorBtnLatchL3   = true;
+            m_editorBtnLatchR3   = true;
+            m_editorClickBlockUntilMs = GetTickCount64() + 350;
+            m_tapBtnAPulseUntilMs = 0;
+            m_tapBtnMenuPulseUntilMs = 0;
+            LOG("Editor VR entry: latched triggers/buttons & 350ms click guard (kind=%d)", static_cast<int>(edKind));
+        }
+        if (leavingEditor) {
+            m_laserTriggerLatch[0] = true;
+            m_laserTriggerLatch[1] = true;
+        }
     }
     m_editorWasActive = inEditor;
     m_prevEditorKind = edKind;
@@ -4808,13 +7093,17 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
     if (!m_actionsInitialized || !enableCtrl ||
         !m_sessionRunning.load(std::memory_order_acquire) ||
         m_sessionState != XR_SESSION_STATE_FOCUSED) {
+        updateHmdOnlySmInput();
         PollNonVrDriveInputs(inRace && !quadInteractive, settingsOpen);
         if (m_repositionMode.load(std::memory_order_relaxed) != 0) {
             StartRepositionMode(0);
         }
         m_ctrlVisuals[0] = {};
         m_ctrlVisuals[1] = {};
-        if (inRace && !quadInteractive && !settingsOpen &&
+        m_prevTabletopGrip[0] = m_prevTabletopGrip[1] = false;
+        m_prevTabletopPinch = false;
+        m_prevTabletopBtnX = m_prevTabletopBtnB = false;
+        if (inRace && !quadInteractive && !inTabletop && !settingsOpen &&
             cfgCopy.driveSteerMode == VR_STEER_AIR_WHEEL && !cockpitRestrictedOut &&
             m_sessionRunning.load(std::memory_order_acquire) &&
             m_sessionState == XR_SESSION_STATE_FOCUSED) {
@@ -4840,7 +7129,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         {
             std::lock_guard<std::mutex> lock(m_ctrlMutex);
             m_ctrlInput = {};
-            m_ctrlInput.suppressXInput = (settingsOpen || (inEditor && m_actionsInitialized && enableCtrl));
+            m_ctrlInput.suppressXInput = (settingsOpen || (inEditor && m_actionsInitialized && enableCtrl) ||
+                                          (inShootMania && quadInteractive));
         }
         m_lastTrigL = 0.0f;
         m_lastTrigR = 0.0f;
@@ -4923,6 +7213,13 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
     bool btnY   = readBool(m_actBtnY, XR_NULL_PATH);
     bool btnMenu= readBool(m_actBtnMenu, XR_NULL_PATH);
 
+    auto smBindUsesButton = [](const VRConfig& c, int smBtn) -> bool {
+        if (smBtn <= SM_BTN_OFF || smBtn >= SM_BTN_COUNT) return false;
+        return c.smBindShoot == smBtn || c.smBindAction == smBtn || c.smBindJump == smBtn ||
+               c.smBindSlot1 == smBtn || c.smBindSlot2 == smBtn ||
+               c.smBindSlot3 == smBtn || c.smBindSlot4 == smBtn;
+    };
+
     const ULONGLONG nowCtrl = GetTickCount64();
     const bool deferA = (menuCombo == VR_MENU_CTRL_BTN_A || menuCombo == VR_MENU_CTRL_HOLD_A);
     const bool deferMenu = (menuCombo == VR_MENU_CTRL_MENU_HOLD);
@@ -4933,6 +7230,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
     if (m_repositionMode.load(std::memory_order_relaxed) == 0) {
         bool comboHeld = false;
         ULONGLONG requiredHoldMs = 200;
+        const bool smHoldLongerA = inShootMania && !quadInteractive && !settingsOpen &&
+                                   smBindUsesButton(cfgCopy, SM_BTN_A);
         switch (menuCombo) {
             case VR_MENU_CTRL_BOTH_TRIGS:
                 comboHeld = (trigL > 0.78f && trigR > 0.78f);
@@ -4956,11 +7255,11 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
                 break;
             case VR_MENU_CTRL_BTN_A:
                 comboHeld = btnA;
-                requiredHoldMs = settingsOpen ? 0 : 350;
+                requiredHoldMs = settingsOpen ? 0 : (smHoldLongerA ? 650 : 350);
                 break;
             case VR_MENU_CTRL_HOLD_A:
                 comboHeld = btnA;
-                requiredHoldMs = settingsOpen ? 0 : 600;
+                requiredHoldMs = settingsOpen ? 0 : (smHoldLongerA ? 650 : 600);
                 break;
             default:
                 comboHeld = false;
@@ -4988,6 +7287,11 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
                     ReleaseLaserMouseIfHeld();
                 } else {
                     VRSettingsUI::Get().ClearVRPointer();
+                    m_editorTriggerLatch[0] = true;
+                    m_editorTriggerLatch[1] = true;
+                    m_laserTriggerLatch[0] = true;
+                    m_laserTriggerLatch[1] = true;
+                    m_editorClickBlockUntilMs = (std::max)(m_editorClickBlockUntilMs, nowCtrl + 250);
                 }
                 m_settingsTriggerLatch[0] = (trigL > 0.40f);
                 m_settingsTriggerLatch[1] = (trigR > 0.40f);
@@ -5067,6 +7371,40 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         }
     }
 
+    {
+        XrVector3f hPos{ 0.0f, 0.0f, 0.0f };
+        XrQuaternionf hQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+        XrVector3f rPos{ 0.0f, 0.0f, 0.0f };
+        float rYaw = 0.0f;
+        bool validHmd = false;
+        {
+            std::lock_guard<std::mutex> lock(m_poseMutex);
+            validHmd = m_hasValidPose;
+            hPos = m_headPos;
+            hQuat = m_headQuat;
+            rPos = m_recenterPos;
+            rYaw = m_recenterYaw;
+        }
+        if (validHmd) {
+            ShootManiaBodyPoses bp{};
+            bp.valid = true;
+            bp.hasHmd = true;
+            bp.hmdPoseLocal = { hQuat, hPos };
+            bp.recenterPosLocal = rPos;
+            bp.recenterYawRad = rYaw;
+            if (m_ctrlVisuals[0].aimValid || m_ctrlVisuals[0].valid) {
+                bp.hasLeftHand = true;
+                bp.leftAimPoseLocal = m_ctrlVisuals[0].aimValid ? m_ctrlVisuals[0].aimPose : m_ctrlVisuals[0].gripPose;
+            }
+            if (m_ctrlVisuals[1].aimValid || m_ctrlVisuals[1].valid) {
+                bp.hasRightHand = true;
+                bp.rightAimPoseLocal = m_ctrlVisuals[1].aimValid ? m_ctrlVisuals[1].aimPose : m_ctrlVisuals[1].gripPose;
+            }
+            std::lock_guard<std::mutex> smLock(m_smMutex);
+            m_smBodyPoses = bp;
+        }
+    }
+
     PollNonVrDriveInputs(inRace && !quadInteractive, settingsOpen);
 
     auto evalCtrlBtn = [&](int bind) -> bool {
@@ -5101,6 +7439,12 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
 
     VRControllerInput nextIn{};
     if (settingsOpen) {
+        {
+            std::lock_guard<std::mutex> lock(m_smMutex);
+            m_smInput = {};
+            m_smSnapTurnLatch = false;
+            m_smLastTurnQpc = 0;
+        }
         m_wheelVisual.visible = false;
         m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
         m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
@@ -5113,7 +7457,7 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         }
         m_lastTrigL = trigL;
         m_lastTrigR = trigR;
-        UpdateSettingsMenuVRPointer(trigL, trigR);
+        UpdateSettingsMenuVRPointer(trigL, trigR, ApplyDeadzone(stickR.y, deadzone));
         if (!btnA) m_btnAConsumedByMenu = false;
         if (!btnMenu) m_btnMenuConsumedByMenu = false;
         m_prevRawBtnA = btnA;
@@ -5121,10 +7465,21 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         return;
     }
 
-    if (m_repositionMode.load(std::memory_order_acquire) != 0) {
-        if (!inRace || quadInteractive) {
+    const int curRepos = m_repositionMode.load(std::memory_order_acquire);
+    if (curRepos != 0) {
+        const bool isSmRepos = (curRepos >= REPOS_MODE_SM_HUD_BASE && curRepos <= REPOS_MODE_SM_HUD_END);
+        const bool validReposCtx = isSmRepos
+            ? (inShootMania && !quadInteractive)
+            : (inRace && !quadInteractive && !inTabletop);
+        if (!validReposCtx) {
             StartRepositionMode(0);
         } else {
+            if (isSmRepos) {
+                std::lock_guard<std::mutex> lock(m_smMutex);
+                m_smInput = {};
+                m_smSnapTurnLatch = false;
+                m_smLastTurnQpc = 0;
+            }
             m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
             m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
             nextIn.active = false;
@@ -5137,9 +7492,9 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
             }
             m_lastTrigL = trigL;
             m_lastTrigR = trigR;
-            UpdateRepositionControls(inRace, gripL > 0.55f, gripR > 0.55f, trigL, trigR,
-                                   ApplyDeadzone(stickR.y, deadzone), btnX, btnB, btnMenu);
-            FlushHaptics(false);
+            UpdateRepositionControls(inRace, inShootMania, gripL > 0.55f, gripR > 0.55f, trigL, trigR,
+                                     ApplyDeadzone(stickR.y, deadzone), btnX, btnB, btnMenu);
+            FlushHaptics(false, false);
             if (!btnA) m_btnAConsumedByMenu = false;
             if (!btnMenu) m_btnMenuConsumedByMenu = false;
             m_prevRawBtnA = btnA;
@@ -5148,9 +7503,41 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         }
     }
 
+    auto evalSmBind = [&](int bind) -> bool {
+        switch (bind) {
+            case SM_BTN_RT:    return trigR > 0.35f;
+            case SM_BTN_LT:    return trigL > 0.35f;
+            case SM_BTN_RGRIP: return gripR > 0.55f;
+            case SM_BTN_LGRIP: return gripL > 0.55f;
+            case SM_BTN_A:     return btnA;
+            case SM_BTN_B:     return btnB;
+            case SM_BTN_X:     return btnX;
+            case SM_BTN_Y:     return btnY;
+            case SM_BTN_L3:    return clickL;
+            case SM_BTN_R3:    return clickR;
+            default:           return false;
+        }
+    };
+    auto mapCtrlBtnToSmBtn = [](int ctrlBtn) -> int {
+        switch (ctrlBtn) {
+            case VR_CTRL_BTN_L3:    return SM_BTN_L3;
+            case VR_CTRL_BTN_R3:    return SM_BTN_R3;
+            case VR_CTRL_BTN_Y:     return SM_BTN_Y;
+            case VR_CTRL_BTN_X:     return SM_BTN_X;
+            case VR_CTRL_BTN_A:     return SM_BTN_A;
+            case VR_CTRL_BTN_B:     return SM_BTN_B;
+            case VR_CTRL_BTN_LGRIP: return SM_BTN_LGRIP;
+            case VR_CTRL_BTN_RGRIP: return SM_BTN_RGRIP;
+            default:                return SM_BTN_OFF;
+        }
+    };
+
     if (!inEditor) {
         // Configurable VR mod controller shortcuts (non-interfering with game/keyboard)
-        const bool scRecenter = evalCtrlBtn(ctrlBindRecenter);
+        const bool smCombatActive = inShootMania && !quadInteractive;
+        const int recenterSmEquiv = mapCtrlBtnToSmBtn(ctrlBindRecenter);
+        const bool suppressRecenterForSm = smCombatActive && smBindUsesButton(cfgCopy, recenterSmEquiv);
+        const bool scRecenter = !suppressRecenterForSm && evalCtrlBtn(ctrlBindRecenter);
         const bool scPreset   = evalCtrlBtn(ctrlBindPreset);
         const bool scHand     = evalCtrlBtn(ctrlBindHandedness);
 
@@ -5159,12 +7546,12 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
             TriggerHapticPulse(hapticHandForBind(ctrlBindRecenter, 0), 0.45f, 35);
             LOG("VR Controller Shortcut: Recentered VR pose, Menu Quad & HUD");
         }
-        if (scHand && !m_prevCtrlShortcut[2]) {
+        if (scHand && !inShootMania && !inTabletop && !m_prevCtrlShortcut[2]) {
             const char* name = ToggleCockpitHandedness();
             TriggerHapticPulse(hapticHandForBind(ctrlBindHandedness, 0), 0.50f, 40);
-            LOG("VR Controller Shortcut: Cockpit -> %s", name);
+            LOG("VR Controller Shortcut: Cockpit <-> Default -> %s", name);
         }
-        if (scPreset && !m_prevCtrlShortcut[1]) {
+        if (scPreset && !inShootMania && !inTabletop && !m_prevCtrlShortcut[1]) {
             int nextPreset = 0;
             {
                 std::lock_guard<std::mutex> lock(GetVRConfigMutex());
@@ -5189,12 +7576,13 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         const bool effectiveBtnMenu = deferMenu ? (nowCtrl < m_tapBtnMenuPulseUntilMs) : btnMenu;
 
         nextIn.active = true;
-        nextIn.inRace = inRace && !quadInteractive;
-        nextIn.suppressXInput = false;
-        nextIn.steerX = ApplyDeadzone(stickL.x, deadzone);
-        nextIn.leftStickY = ApplyDeadzone(stickL.y, deadzone);
-        nextIn.rightStickX = ApplyDeadzone(stickR.x, deadzone);
-        nextIn.rightStickY = ApplyDeadzone(stickR.y, deadzone);
+        nextIn.inRace = (inRace || smCombatActive) && !quadInteractive;
+        nextIn.suppressXInput = (inShootMania && quadInteractive);
+        nextIn.suppressRightStickDpad = smCombatActive;
+        nextIn.steerX = smCombatActive ? 0.0f : ApplyDeadzone(stickL.x, deadzone);
+        nextIn.leftStickY = smCombatActive ? 0.0f : ApplyDeadzone(stickL.y, deadzone);
+        nextIn.rightStickX = smCombatActive ? 0.0f : ApplyDeadzone(stickR.x, deadzone);
+        nextIn.rightStickY = smCombatActive ? 0.0f : ApplyDeadzone(stickR.y, deadzone);
         nextIn.gasTrigger = trigR;
         nextIn.brakeTrigger = trigL;
         nextIn.leftGrip = gripL;
@@ -5205,6 +7593,100 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         nextIn.btnY = btnY;
         nextIn.btnMenu = effectiveBtnMenu;
 
+        if (smCombatActive) {
+            ShootManiaVRInput smIn{};
+            smIn.active = true;
+            smIn.moveStickX = ApplyDeadzone(stickL.x, deadzone);
+            smIn.moveStickY = ApplyDeadzone(stickL.y, deadzone);
+            smIn.btnFire   = evalSmBind(cfgCopy.smBindShoot);
+            smIn.btnAction = evalSmBind(cfgCopy.smBindAction);
+            smIn.btnJump   = evalSmBind(cfgCopy.smBindJump);
+            smIn.btnSlot1  = evalSmBind(cfgCopy.smBindSlot1);
+            smIn.btnSlot2  = evalSmBind(cfgCopy.smBindSlot2);
+            smIn.btnSlot3  = evalSmBind(cfgCopy.smBindSlot3);
+            smIn.btnSlot4  = evalSmBind(cfgCopy.smBindSlot4);
+
+            XrVector3f hPos{ 0.0f, 0.0f, 0.0f };
+            XrQuaternionf hq{ 0.0f, 0.0f, 0.0f, 1.0f };
+            XrVector3f rPos{ 0.0f, 0.0f, 0.0f };
+            float rYaw = 0.0f;
+            bool validHmd = false;
+            {
+                std::lock_guard<std::mutex> lock(m_poseMutex);
+                validHmd = m_hasValidPose;
+                hPos = m_headPos;
+                hq = m_headQuat;
+                rPos = m_recenterPos;
+                rYaw = m_recenterYaw;
+            }
+            if (validHmd) {
+                smIn.allowHmdPose = true;
+                smIn.hmdPoseLocal = { hq, hPos };
+                smIn.recenterPosLocal = rPos;
+                smIn.recenterYawRad = rYaw;
+                ComputeRecenteredYawPitchXR(hq, rYaw, smIn.hmdYawRad, smIn.hmdPitchRad);
+            }
+            if (m_ctrlVisuals[1].aimValid) {
+                smIn.hasRightAimPose = true;
+                smIn.rightAimPoseLocal = m_ctrlVisuals[1].aimPose;
+                ComputeRecenteredYawPitchXR(m_ctrlVisuals[1].aimPose.orientation, rYaw,
+                                            smIn.rightHandYawRad, smIn.rightHandPitchRad);
+            }
+            if (m_ctrlVisuals[1].valid) {
+                smIn.hasRightGripPose = true;
+                smIn.rightGripPoseLocal = m_ctrlVisuals[1].gripPose;
+            }
+            if (m_ctrlVisuals[0].valid || m_ctrlVisuals[0].aimValid) {
+                const XrPosef& lPose = m_ctrlVisuals[0].aimValid ? m_ctrlVisuals[0].aimPose : m_ctrlVisuals[0].gripPose;
+                float dummyPitch = 0.0f;
+                smIn.hasLeftHandPose = true;
+                smIn.hasLeftGripPose = m_ctrlVisuals[0].valid;
+                smIn.leftHandPoseLocal = lPose;
+                ComputeRecenteredYawPitchXR(lPose.orientation, rYaw, smIn.leftHandYawRad, dummyPitch);
+            }
+
+            constexpr float kDeg2Rad = 0.0174532925f;
+            const float rx = ApplyDeadzone(stickR.x, deadzone);
+            float turnDelta = 0.0f;
+            LARGE_INTEGER qpcNow{};
+            QueryPerformanceCounter(&qpcNow);
+
+            std::lock_guard<std::mutex> lock(m_smMutex);
+            if (cfgCopy.smTurnMode == SM_TURN_SNAP_30 || cfgCopy.smTurnMode == SM_TURN_SNAP_45) {
+                const float snapRad = (cfgCopy.smTurnMode == SM_TURN_SNAP_30) ? (30.0f * kDeg2Rad) : (45.0f * kDeg2Rad);
+                if (!m_smSnapTurnLatch && std::fabs(rx) > 0.65f) {
+                    turnDelta = (rx > 0.0f) ? -snapRad : snapRad;
+                    m_smSnapTurnLatch = true;
+                    TriggerHapticPulse(1, 0.22f, 16);
+                } else if (std::fabs(rx) < 0.35f) {
+                    m_smSnapTurnLatch = false;
+                }
+            } else if (cfgCopy.smTurnMode == SM_TURN_SMOOTH) {
+                m_smSnapTurnLatch = false;
+                static const LONGLONG kQpcFreq = []() {
+                    LARGE_INTEGER f{};
+                    QueryPerformanceFrequency(&f);
+                    return f.QuadPart;
+                }();
+                float dtTurn = 0.011f;
+                if (m_smLastTurnQpc != 0 && kQpcFreq > 0) {
+                    const double el = static_cast<double>(qpcNow.QuadPart - m_smLastTurnQpc) /
+                                      static_cast<double>(kQpcFreq);
+                    dtTurn = std::clamp(static_cast<float>(el), 0.001f, 0.05f);
+                }
+                if (std::fabs(rx) > 0.01f) {
+                    turnDelta = -rx * (cfgCopy.smSmoothTurnSpeed * kDeg2Rad) * dtTurn;
+                }
+            } else {
+                m_smSnapTurnLatch = false;
+            }
+            m_smLastTurnQpc = qpcNow.QuadPart;
+            m_smInput = smIn;
+            m_smPendingTurnDeltaYaw += turnDelta;
+        } else {
+            updateHmdOnlySmInput();
+        }
+
         const ULONGLONG nowWheel = GetTickCount64();
         float wheelDt = 0.011f;
         if (m_lastWheelUpdateMs != 0 && nowWheel >= m_lastWheelUpdateMs) {
@@ -5212,7 +7694,34 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         }
         m_lastWheelUpdateMs = nowWheel;
 
-        if (inRace && !quadInteractive && cfgCopy.driveSteerMode == VR_STEER_AIR_WHEEL && !cockpitRestrictedOut) {
+        if (inTabletop) {
+            UpdateTabletopReplayControls(gripL > 0.55f, gripR > 0.55f,
+                                         stickL.x, stickL.y, stickR.x, stickR.y,
+                                         btnX, btnB, deadzone);
+            nextIn.active = false;
+            nextIn.inRace = false;
+            nextIn.suppressXInput = true;
+            nextIn.suppressGripButtons = true;
+        } else {
+            if (inSpectatorReplay && cfgCopy.enableTabletopReplay) {
+                if (btnB && !m_prevTabletopBtnB) {
+                    TabletopCameraDelta delta{};
+                    delta.toggleCockpitView = true;
+                    delta.hasInput = true;
+                    if (GameHooks::IsInstalled()) {
+                        GameHooks::ApplyTabletopCameraDelta(delta);
+                    }
+                    TriggerHapticPulse(1, 0.28f, 16);
+                }
+                nextIn.btnB = false;
+            }
+            m_prevTabletopGrip[0] = m_prevTabletopGrip[1] = false;
+            m_prevTabletopPinch = false;
+            m_prevTabletopBtnX = false;
+            m_prevTabletopBtnB = (inSpectatorReplay && cfgCopy.enableTabletopReplay) ? btnB : false;
+        }
+
+        if (inRace && !quadInteractive && !inTabletop && cfgCopy.driveSteerMode == VR_STEER_AIR_WHEEL && !cockpitRestrictedOut) {
             VehicleTelemetry tel{};
             if (GameHooks::IsInstalled()) {
                 GameHooks::GetVehicleTelemetry(tel);
@@ -5228,7 +7737,7 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
             m_airWheelPrevGrabCount = 0;
         }
 
-        if (inRace && !quadInteractive &&
+        if (inRace && !quadInteractive && !inTabletop &&
             (m_airWheelGrabbed[0] || m_airWheelGrabbed[1] ||
              trigL > 0.10f || trigR > 0.10f ||
              std::fabs(nextIn.steerX) > 0.08f || std::fabs(nextIn.leftStickY) > 0.08f ||
@@ -5243,8 +7752,26 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
         m_lastTrigL = trigL;
         m_lastTrigR = trigR;
         UpdateLaserPointer(quadInteractive, quadPose, quadW, quadH, trigL, trigR);
-        FlushHaptics(inRace && !quadInteractive);
+        if (smCombatActive) {
+            m_ctrlVisuals[0].isActivePointer = false;
+            m_ctrlVisuals[0].laserMode = 0;
+            m_ctrlVisuals[0].laserHit = false;
+            m_ctrlVisuals[0].laserDist = 0.0f;
+            if (cfgCopy.smShowAimLaser && cfgCopy.smAimMode == SM_AIM_HAND && m_ctrlVisuals[1].aimValid) {
+                m_ctrlVisuals[1].isActivePointer = true;
+                m_ctrlVisuals[1].laserMode = 5;
+                m_ctrlVisuals[1].laserHit = false;
+                m_ctrlVisuals[1].laserDist = 0.0f;
+            } else {
+                m_ctrlVisuals[1].isActivePointer = false;
+                m_ctrlVisuals[1].laserMode = 0;
+                m_ctrlVisuals[1].laserHit = false;
+                m_ctrlVisuals[1].laserDist = 0.0f;
+            }
+        }
+        FlushHaptics(inRace && !quadInteractive, smCombatActive);
     } else {
+        updateHmdOnlySmInput();
         m_wheelVisual.visible = false;
         m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
         m_airWheelPrevNear[0] = m_airWheelPrevNear[1] = false;
@@ -5264,7 +7791,7 @@ void OpenXRManager::UpdateControllers(bool inRace, bool quadInteractive, const X
                              ApplyDeadzone(stickR.x, deadzone), ApplyDeadzone(stickR.y, deadzone),
                              btnA, btnB, btnX, btnY, btnMenu, clickL, clickR,
                              deferA, m_btnAConsumedByMenu, deferMenu, m_btnMenuConsumedByMenu);
-        FlushHaptics(false);
+        FlushHaptics(false, false);
     }
     if (!btnA) m_btnAConsumedByMenu = false;
     if (!btnMenu) m_btnMenuConsumedByMenu = false;
@@ -5303,6 +7830,11 @@ void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quad
     float hitV[2] = { 0.5f, 0.5f };
     float hitDist[2] = { 0.0f, 0.0f };
     float trigVal[2] = { trigL, trigR };
+    for (int h = 0; h < 2; ++h) {
+        if (trigVal[h] < 0.25f) {
+            m_laserTriggerLatch[h] = false;
+        }
+    }
 
     for (int h = 0; h < 2; ++h) {
         if (m_aimSpace[h] == XR_NULL_HANDLE) continue;
@@ -5434,7 +7966,7 @@ void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quad
     }
     m_loggedFocusWarning = false;
 
-    const bool clickPressEdge = (!m_laserMouseDown && tr > 0.65f);
+    const bool clickPressEdge = !m_laserTriggerLatch[curHand] && (!m_laserMouseDown && tr > 0.65f);
     const bool movedEnough = !m_hasPrevLaserUV ||
                              std::fabs(m_laserU - m_prevLaserU) > 0.0008f ||
                              std::fabs(m_laserV - m_prevLaserV) > 0.0008f;
@@ -5474,12 +8006,20 @@ bool OpenXRManager::BeginNextXRFrame() {
 
     m_ctrlSyncedThisFrame = false;
 
+    LARGE_INTEGER qpcBeforeWait{};
+    QueryPerformanceCounter(&qpcBeforeWait);
+
     XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
     m_frameState = { XR_TYPE_FRAME_STATE };
     XrResult res = m_xrWaitFrame(m_session, &waitInfo, &m_frameState);
     if (XR_FAILED(res)) {
         LOG("xrWaitFrame failed: %d", res);
         return false;
+    }
+
+    if (m_frameState.predictedDisplayPeriod > 1000000LL &&
+        m_frameState.predictedDisplayPeriod < 100000000LL) {
+        m_targetFrameMs = static_cast<float>(m_frameState.predictedDisplayPeriod) / 1000000.0f;
     }
 
     XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
@@ -5494,6 +8034,12 @@ bool OpenXRManager::BeginNextXRFrame() {
     locateInfo.displayTime = m_frameState.predictedDisplayTime;
     locateInfo.space = m_localSpace;
 
+    float fovCropScale = 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        fovCropScale = GetVRConfig().fovCropScale;
+    }
+
     uint32_t viewCount = 2;
     XrViewState viewState{ XR_TYPE_VIEW_STATE };
     m_views[0] = { XR_TYPE_VIEW };
@@ -5501,6 +8047,9 @@ bool OpenXRManager::BeginNextXRFrame() {
     res = m_xrLocateViews(m_session, &locateInfo, &viewState, 2, &viewCount, m_views);
     if (XR_SUCCEEDED(res) && viewCount >= 2 &&
         (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+        m_views[0].fov = ApplyFovCrop(m_views[0].fov, fovCropScale);
+        m_views[1].fov = ApplyFovCrop(m_views[1].fov, fovCropScale);
+
         std::lock_guard<std::mutex> lock(m_poseMutex);
         m_latchedViews[0] = m_views[0];
         m_latchedViews[1] = m_views[1];
@@ -5520,12 +8069,112 @@ bool OpenXRManager::BeginNextXRFrame() {
         }
     }
 
+    {
+        XrVector3f hPos{ 0.0f, 0.0f, 0.0f };
+        XrQuaternionf hQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+        XrVector3f rPos{ 0.0f, 0.0f, 0.0f };
+        float rYaw = 0.0f;
+        bool hasHmd = false;
+        {
+            std::lock_guard<std::mutex> lock(m_poseMutex);
+            hasHmd = m_hasValidPose;
+            hPos = m_headPos;
+            hQuat = m_headQuat;
+            rPos = m_recenterPos;
+            rYaw = m_recenterYaw;
+        }
+        bool enableCtrl = true;
+        {
+            std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+            enableCtrl = GetVRConfig().enableControllers;
+        }
+        ShootManiaBodyPoses bp{};
+        if (hasHmd) {
+            bp.valid = true;
+            bp.hasHmd = true;
+            bp.hmdPoseLocal = { hQuat, hPos };
+            bp.recenterPosLocal = rPos;
+            bp.recenterYawRad = rYaw;
+            if (enableCtrl && m_actionsInitialized && m_sessionState == XR_SESSION_STATE_FOCUSED &&
+                m_frameState.predictedDisplayTime != 0 && m_localSpace != XR_NULL_HANDLE) {
+                const XrSpaceLocationFlags needPoseFlags =
+                    XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+                auto locateHandAimOrGrip = [&](int handIdx, XrPosef& outPose) -> bool {
+                    if (m_aimSpace[handIdx] != XR_NULL_HANDLE) {
+                        XrSpaceLocation loc{ XR_TYPE_SPACE_LOCATION };
+                        if (XR_SUCCEEDED(m_xrLocateSpace(m_aimSpace[handIdx], m_localSpace,
+                                                         m_frameState.predictedDisplayTime, &loc)) &&
+                            (loc.locationFlags & needPoseFlags) == needPoseFlags) {
+                            outPose = loc.pose;
+                            return true;
+                        }
+                    }
+                    if (m_gripSpace[handIdx] != XR_NULL_HANDLE) {
+                        XrSpaceLocation loc{ XR_TYPE_SPACE_LOCATION };
+                        if (XR_SUCCEEDED(m_xrLocateSpace(m_gripSpace[handIdx], m_localSpace,
+                                                         m_frameState.predictedDisplayTime, &loc)) &&
+                            (loc.locationFlags & needPoseFlags) == needPoseFlags) {
+                            outPose = loc.pose;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                bp.hasLeftHand  = locateHandAimOrGrip(0, bp.leftAimPoseLocal);
+                bp.hasRightHand = locateHandAimOrGrip(1, bp.rightAimPoseLocal);
+            }
+        }
+        std::lock_guard<std::mutex> smLock(m_smMutex);
+        m_smBodyPoses = bp;
+    }
+
+    QueryPerformanceCounter(&m_perfFrameWorkStartQpc);
+    m_perfPreWaitCpuTicks = (m_perfAfterSubmitQpc.QuadPart != 0 && qpcBeforeWait.QuadPart > m_perfAfterSubmitQpc.QuadPart)
+        ? (qpcBeforeWait.QuadPart - m_perfAfterSubmitQpc.QuadPart) : 0LL;
+
+    if (m_perfStatsActive.load(std::memory_order_relaxed)) {
+        BeginGpuFrameTiming();
+    }
+
     m_frameActive = true;
+    m_xrShouldRender.store(m_frameState.shouldRender != XR_FALSE, std::memory_order_release);
+    m_frameActiveAtomic.store(true, std::memory_order_release);
     return true;
 }
 
 void OpenXRManager::SubmitEndFrame(const XrFrameEndInfo& endInfo) {
     XrResult res = m_xrEndFrame(m_session, &endInfo);
+    if (XR_FAILED(res) && endInfo.layerCount > 0 && endInfo.layers && endInfo.layers[0] &&
+        endInfo.layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+        const auto* origProj = reinterpret_cast<const XrCompositionLayerProjection*>(endInfo.layers[0]);
+        if (origProj->viewCount >= 2 && origProj->views &&
+            (origProj->views[0].next != nullptr || origProj->views[1].next != nullptr)) {
+            XrCompositionLayerProjectionView viewsNoDepth[2] = {
+                origProj->views[0],
+                origProj->views[1]
+            };
+            viewsNoDepth[0].next = nullptr;
+            viewsNoDepth[1].next = nullptr;
+
+            XrCompositionLayerProjection projNoDepth = *origProj;
+            projNoDepth.views = viewsNoDepth;
+
+            const XrCompositionLayerBaseHeader* retryLayers[20] = {};
+            const uint32_t count = (endInfo.layerCount <= 20u) ? endInfo.layerCount : 20u;
+            retryLayers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projNoDepth);
+            for (uint32_t i = 1; i < count; ++i) {
+                retryLayers[i] = endInfo.layers[i];
+            }
+
+            XrFrameEndInfo retryInfo = endInfo;
+            retryInfo.layerCount = count;
+            retryInfo.layers = retryLayers;
+
+            LOG("WARNING: xrEndFrame rejected depth layer (res=%d); disabling XR depth submission and retrying", res);
+            m_depthRuntimeOk = false;
+            res = m_xrEndFrame(m_session, &retryInfo);
+        }
+    }
     if (XR_FAILED(res)) {
         if (m_endFrameFailCount == 0 || (m_endFrameFailCount % 120) == 0) {
             LOG("ERROR: xrEndFrame failed: %d (count=%u)", res, m_endFrameFailCount + 1);
@@ -5534,11 +8183,15 @@ void OpenXRManager::SubmitEndFrame(const XrFrameEndInfo& endInfo) {
     } else {
         m_endFrameFailCount = 0;
     }
+    QueryPerformanceCounter(&m_perfAfterSubmitQpc);
     m_frameActive = false;
+    m_frameActiveAtomic.store(false, std::memory_order_release);
+    m_xrShouldRender.store(false, std::memory_order_release);
 }
 
 void OpenXRManager::EndXRFrameEmpty() {
     if (!m_frameActive) return;
+    EndAndPollGpuFrameTiming();
     XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
     endInfo.displayTime = m_frameState.predictedDisplayTime;
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -5652,6 +8305,7 @@ void OpenXRManager::PollHotkeys() {
     }
 
     bool anyConfigChanged = false;
+    const bool inSm = GameHooks::IsInstalled() && GameHooks::IsInShootMania();
 
     if (pressed[HK_CYCLE_RES]) {
         bool active = false;
@@ -5682,10 +8336,10 @@ void OpenXRManager::PollHotkeys() {
             LOG("Hotkey CycleRes: Native VR Resolution -> OFF (Desktop / 1080p)");
         }
     }
-    if (pressed[HK_TOGGLE_HANDEDNESS]) {
+    if (!inSm && pressed[HK_TOGGLE_HANDEDNESS]) {
         const char* name = ToggleCockpitHandedness();
         anyConfigChanged = true;
-        LOG("Hotkey ToggleHandedness: Cockpit -> %s", name);
+        LOG("Hotkey ToggleCockpitDefault: Camera -> %s", name);
     }
     if (pressed[HK_RECENTER]) {
         RecenterAll();
@@ -5699,7 +8353,7 @@ void OpenXRManager::PollHotkeys() {
         anyConfigChanged = true;
         LOG("Hotkey ToggleQuad: VR mode -> %s", cfg.forceMode == VR_FORCE_QUAD ? "Quad (Cinema)" : "Auto (Full 6DoF + UI Layer)");
     }
-    if (pressed[HK_CYCLE_PRESET]) {
+    if (!inSm && pressed[HK_CYCLE_PRESET]) {
         int nextPreset = 0;
         {
             std::lock_guard<std::mutex> lock(GetVRConfigMutex());
@@ -5709,7 +8363,7 @@ void OpenXRManager::PollHotkeys() {
         anyConfigChanged = true;
         LOG("Hotkey CyclePreset: Preset -> %s", name);
     }
-    if (pressed[HK_CYCLE_HORIZON]) {
+    if (!inSm && pressed[HK_CYCLE_HORIZON]) {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         VRConfig& cfg = GetVRConfig();
         if (cfg.horizonLock < 0.25f) cfg.horizonLock = 0.35f;
@@ -5765,12 +8419,19 @@ void OpenXRManager::PollHotkeys() {
 
 bool OpenXRManager::RenderControllerOverlayLayer(const XrView views[2],
                                                  XrCompositionLayerProjection& outLayer,
-                                                 XrCompositionLayerProjectionView outProjViews[2]) {
+                                                 XrCompositionLayerProjectionView outProjViews[2],
+                                                 bool hideCtrlShells) {
     if (!m_initialized.load(std::memory_order_relaxed) ||
         !m_sessionRunning.load(std::memory_order_acquire) ||
         m_localSpace == XR_NULL_HANDLE ||
         (!m_ctrlVisuals[0].valid && !m_ctrlVisuals[1].valid && !m_wheelVisual.visible)) {
         return false;
+    }
+
+    VRControllerHandVisual drawVisuals[2] = { m_ctrlVisuals[0], m_ctrlVisuals[1] };
+    if (hideCtrlShells) {
+        drawVisuals[0].hideShell = true;
+        drawVisuals[1].hideShell = true;
     }
 
     const uint32_t recW = (m_viewConfigs[0].recommendedImageRectWidth >= 640u)
@@ -5805,7 +8466,7 @@ bool OpenXRManager::RenderControllerOverlayLayer(const XrView views[2],
         }
 
         const bool rendered = m_ctrlRenderer.RenderEye(
-            sc.rtvs[imageIndex], sc.width, sc.height, views[e], m_ctrlVisuals,
+            sc.rtvs[imageIndex], sc.width, sc.height, views[e], drawVisuals,
             m_wheelVisual.visible ? &m_wheelVisual : nullptr);
 
         XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
@@ -5880,6 +8541,12 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         ReleaseAllEditorInputs();
         m_editorWasActive = false;
         m_prevEditorKind = EDITOR_NONE;
+        m_editorTriggerLatch[0] = m_editorTriggerLatch[1] = false;
+        m_laserTriggerLatch[0] = m_laserTriggerLatch[1] = false;
+        m_editorBtnLatchA = m_editorBtnLatchB = m_editorBtnLatchX = m_editorBtnLatchY = false;
+        m_editorBtnLatchMenu = m_editorBtnLatchL3 = m_editorBtnLatchR3 = false;
+        m_prevEditorForceFullUi = false;
+        m_editorClickBlockUntilMs = 0;
         ReleaseLaserMouseIfHeld();
         {
             std::lock_guard<std::mutex> lock(m_ctrlMutex);
@@ -5910,6 +8577,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         cfgCopy = GetVRConfig();
     }
+    m_perfStatsActive.store(cfgCopy.showPerfStats, std::memory_order_relaxed);
     const int forceMode = cfgCopy.forceMode;
     const float quadWidth = cfgCopy.quadWidth;
     const float hudDistance = cfgCopy.hudDistance;
@@ -5929,7 +8597,26 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
     const bool hooksReady = GameHooks::IsInstalled();
     const bool inRace = hooksReady && GameHooks::IsInRace();
-    const EditorKind edKind = (!inRace && enableEditorVR && hooksReady)
+    const bool inShootMania = hooksReady && !inRace && GameHooks::IsInShootMania();
+    ShootManiaLiveState smState{};
+    if (inShootMania) {
+        GameHooks::GetShootManiaLiveState(smState);
+    }
+    bool smRawCursor = false;
+    if (inShootMania) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0) {
+                smRawCursor = true;
+            }
+        }
+    }
+    const bool smUiCursorMode = inShootMania && (smState.inGameMenu || smRawCursor);
+    const EditorKind edKind = (!inRace && !inShootMania && enableEditorVR && hooksReady)
         ? GameHooks::GetEditorKind() : EDITOR_NONE;
     const bool inEditor = (edKind != EDITOR_NONE);
     const bool hasModalMenus = inEditor && GameHooks::HasActiveMenus();
@@ -5943,18 +8630,22 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         VRSettingsUI::Get().PollKeyCaptureFallback();
     }
 
-    if (hooksReady && ((inRace != m_prevInRaceForProfile) || (++m_modePollCounter >= 15u))) {
-        m_modePollCounter = 0;
-        m_prevInRaceForProfile = inRace;
-        char carBuf[128] = {};
-        char legacyBuf[128] = {};
-        if (GameHooks::GetActiveCarProfileKey(carBuf, sizeof(carBuf), legacyBuf, sizeof(legacyBuf))) {
-            if (SwitchActiveModeProfile(carBuf, legacyBuf)) {
-                {
-                    std::lock_guard<std::mutex> lock(GetVRConfigMutex());
-                    cfgCopy = GetVRConfig();
-                }
-                if (settingsOpen) {
+    if (hooksReady && (m_repositionMode.load(std::memory_order_relaxed) == 0)) {
+        const uint32_t carModelVer = GameHooks::GetCarModelVersion();
+        if ((inRace != m_prevInRaceForProfile) || (inShootMania != m_prevInSmForProfile) ||
+            (carModelVer != m_lastCarModelVersion) || (++m_modePollCounter >= 15u)) {
+            m_modePollCounter = 0;
+            m_prevInRaceForProfile = inRace;
+            m_prevInSmForProfile = inShootMania;
+            m_lastCarModelVersion = carModelVer;
+            char carBuf[128] = {};
+            char legacyBuf[128] = {};
+            if (GameHooks::GetActiveCarProfileKey(carBuf, sizeof(carBuf), legacyBuf, sizeof(legacyBuf))) {
+                if (SwitchActiveModeProfile(carBuf, legacyBuf)) {
+                    {
+                        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+                        cfgCopy = GetVRConfig();
+                    }
                     VRSettingsUI::Get().MarkDirty();
                 }
             }
@@ -5981,21 +8672,45 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
     const int reposMode = m_repositionMode.load(std::memory_order_relaxed);
     const bool cockpitRestrictedOut = cfgCopy.cockpitOnlyWheelAndHud && !IsCockpitCameraPreset(cfgCopy.presetIndex);
-    const bool showAirWheelOverlay = wantFullVR && inRace &&
-        (((cfgCopy.driveSteerMode == VR_STEER_AIR_WHEEL) && !cockpitRestrictedOut) || (reposMode != 0));
+    const bool inTabletop = wantFullVR && inRace && hooksReady && GameHooks::IsTabletopDioramaActive();
+    const bool showRearMirror = wantFullVR && inRace && !inTabletop &&
+        ((cfgCopy.enableRearviewMirror && !cockpitRestrictedOut) || (reposMode == REPOS_MODE_MIRROR));
+    const bool showAirWheelOverlay = wantFullVR && inRace && !inTabletop &&
+        (((cfgCopy.driveSteerMode == VR_STEER_AIR_WHEEL) && !cockpitRestrictedOut) || (reposMode == REPOS_MODE_WHEEL));
+    const bool showSmOrigHands = wantFullVR && inShootMania && !smUiCursorMode && !settingsOpen &&
+        cfgCopy.smShowOriginalBody && smState.inFirstPerson && smState.hasCharVis;
+    const bool showSmCombatCtrl = wantFullVR && inShootMania && !smUiCursorMode && !settingsOpen &&
+        smState.hasCharVis &&
+        (showSmOrigHands
+            ? (cfgCopy.smShowAimLaser && cfgCopy.smAimMode == SM_AIM_HAND)
+            : (cfgCopy.smAimMode == SM_AIM_HAND || cfgCopy.smMoveBasis == SM_MOVE_LEFT_HAND));
     const bool allowMenuCtrlOverlay =
-        (!inRace || settingsOpen) && (showControllersInMenu || settingsOpen) &&
+        ((!inRace && !inShootMania) || smUiCursorMode || settingsOpen) &&
+        (showControllersInMenu || settingsOpen) &&
         enableControllers && m_actionsInitialized;
+    const bool allowSmCtrlOverlay =
+        showSmCombatCtrl && enableControllers && m_actionsInitialized;
+    const bool allowTabletopCtrlOverlay =
+        inTabletop && !settingsOpen && enableControllers && m_actionsInitialized;
+    const bool allowReposCtrlOverlay =
+        wantFullVR && !settingsOpen && enableControllers && m_actionsInitialized &&
+        ((inRace && !inTabletop && (reposMode != 0)) ||
+         (inShootMania && (reposMode >= REPOS_MODE_SM_HUD_BASE && reposMode <= REPOS_MODE_SM_HUD_END)));
     const bool allowAirWheelOverlay =
         showAirWheelOverlay && ((reposMode == 0) || (enableControllers && m_actionsInitialized));
     const bool allowCtrlOverlay =
-        (allowMenuCtrlOverlay || allowAirWheelOverlay) && (m_sessionState == XR_SESSION_STATE_FOCUSED);
+        (allowMenuCtrlOverlay || allowSmCtrlOverlay || allowTabletopCtrlOverlay ||
+         allowReposCtrlOverlay || allowAirWheelOverlay) &&
+        (m_sessionState == XR_SESSION_STATE_FOCUSED);
 
     VehicleTelemetry tel{};
     RaceHudData raceHud{};
+    ShootManiaHudData smHud{};
     if (inRace && hooksReady) {
         GameHooks::GetVehicleTelemetry(tel);
         GameHooks::GetRaceHudData(raceHud);
+    } else if (inShootMania && hooksReady) {
+        GameHooks::GetShootManiaHudData(smHud);
     }
 
     if (inRace && !settingsOpen && cfgCopy.enableHapticRaceCues && raceHud.valid) {
@@ -6054,15 +8769,93 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     const float vigInner = 0.62f - 0.26f * vigStrength;
     const float vigOuter = 1.15f - 0.20f * vigStrength;
 
-    const int activeMode = wantFullVR ? (inRace ? 2 : (inEditor ? 3 : 1)) : 0;
+    const int activeMode = wantFullVR ? (inRace ? 2 : (inShootMania ? 4 : (inEditor ? 3 : 1))) : 0;
+    {
+        LARGE_INTEGER qpcNow{}, qpcFreq{};
+        QueryPerformanceCounter(&qpcNow);
+        QueryPerformanceFrequency(&qpcFreq);
+        float rawDtSec = 0.011f;
+        if (m_fadeLastQpc.QuadPart != 0 && qpcFreq.QuadPart > 0) {
+            rawDtSec = static_cast<float>(
+                static_cast<double>(qpcNow.QuadPart - m_fadeLastQpc.QuadPart) /
+                static_cast<double>(qpcFreq.QuadPart));
+        }
+        m_fadeLastQpc = qpcNow;
+
+        float curCamPos[3] = {};
+        const bool curCamValid = hooksReady && GameHooks::GetLastCameraWorldPos(curCamPos);
+
+        if (cfgCopy.comfortFadeTransitions && !settingsOpen) {
+            const ULONGLONG nowFadeMs = GetTickCount64();
+            auto triggerFade = [&](float target, ULONGLONG holdMs) {
+                if (target > m_fadeAmount) {
+                    m_fadeAmount = target;
+                }
+                if (nowFadeMs + holdMs > m_fadeHoldUntilMs) {
+                    m_fadeHoldUntilMs = nowFadeMs + holdMs;
+                }
+            };
+
+            if (rawDtSec > 0.30f) {
+                triggerFade(0.90f, 120ULL);
+            }
+            if (m_prevFadeMode != -1 && activeMode != m_prevFadeMode) {
+                triggerFade(0.85f, 100ULL);
+            }
+            if (inRace && raceHud.valid && m_prevFadeInRace && m_prevFadeHudValid &&
+                (raceHud.nbRespawns > m_prevFadeRespawns || (raceHud.raceState == 0 && m_prevFadeRaceState != 0))) {
+                triggerFade(0.78f, 60ULL);
+            }
+            if (wantFullVR && !inEditor && (inRace || inShootMania) && curCamValid && m_prevFadeCamValid) {
+                const float dx = curCamPos[0] - m_prevFadeCamPos[0];
+                const float dy = curCamPos[1] - m_prevFadeCamPos[1];
+                const float dz = curCamPos[2] - m_prevFadeCamPos[2];
+                const float distM = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float jumpThreshold = (std::max)(18.0f, 350.0f * std::clamp(rawDtSec, 0.004f, 0.25f));
+                if (distM > jumpThreshold) {
+                    triggerFade(0.75f, 50ULL);
+                }
+            }
+
+            if (nowFadeMs >= m_fadeHoldUntilMs) {
+                const float stepDt = std::clamp(rawDtSec, 0.001f, 0.05f);
+                m_fadeAmount = (std::max)(0.0f, m_fadeAmount - stepDt * 3.2f);
+            }
+        } else {
+            m_fadeAmount = 0.0f;
+            m_fadeHoldUntilMs = 0ULL;
+        }
+
+        m_prevFadeMode = activeMode;
+        m_prevFadeInRace = inRace;
+        m_prevFadeHudValid = inRace && raceHud.valid;
+        m_prevFadeRespawns = raceHud.valid ? raceHud.nbRespawns : 0;
+        m_prevFadeRaceState = raceHud.valid ? raceHud.raceState : -1;
+        m_prevFadeCamValid = curCamValid;
+        if (curCamValid) {
+            m_prevFadeCamPos[0] = curCamPos[0];
+            m_prevFadeCamPos[1] = curCamPos[1];
+            m_prevFadeCamPos[2] = curCamPos[2];
+        }
+    }
+    const float fadeBlack = m_fadeAmount;
+
     if (activeMode != m_lastLoggedVrMode) {
         m_lastLoggedVrMode = activeMode;
-        LOG("VR mode -> %s (forceMode=%d, inRace=%d, inEditor=%d kind=%d, noWorld=%u, bb=%ux%u)",
+        LOG("VR mode -> %s (forceMode=%d, inRace=%d, inSM=%d, inEditor=%d kind=%d, noWorld=%u, bb=%ux%u)",
             activeMode == 2 ? "Race 6DoF Stereo + HUD Quad" :
+            (activeMode == 4 ? "ShootMania 6DoF Stereo + Combat/UI Quad" :
             (activeMode == 3 ? "Editor 6DoF Stereo + Dual-Mode UI/3D" :
-            (activeMode == 1 ? "Menu 3D Stereo + UI Quad" : "Fallback Cinema Quad")),
-            forceMode, inRace ? 1 : 0, inEditor ? 1 : 0, static_cast<int>(edKind),
+            (activeMode == 1 ? "Menu 3D Stereo + UI Quad" : "Fallback Cinema Quad"))),
+            forceMode, inRace ? 1 : 0, inShootMania ? 1 : 0, inEditor ? 1 : 0, static_cast<int>(edKind),
             m_noWorldFrameCount, bbDesc.Width, bbDesc.Height);
+    }
+    if (cfgCopy.stereoMethod != m_lastLoggedStereoMethod) {
+        m_lastLoggedStereoMethod = cfgCopy.stereoMethod;
+        LOG("VR Stereo Method -> %s",
+            (cfgCopy.stereoMethod == VR_STEREO_DUAL_EYE)
+                ? (GameHooks::IsDualEyeHookReady() ? "Simultaneous Dual-Eye (Same-Frame L+R)" : "Dual-Eye requested (AER fallback)")
+                : "Alternate Eye Rendering (AER)");
     }
 
     float aspect = static_cast<float>(bbDesc.Width) / static_cast<float>(bbDesc.Height);
@@ -6071,7 +8864,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
     float cursorU = 0.5f, cursorV = 0.5f;
     bool cursorVisible = false;
-    QueryCursorState(inRace, cursorU, cursorV, cursorVisible);
+    QueryCursorState(inRace || (inShootMania && !smUiCursorMode), cursorU, cursorV, cursorVisible);
 
     const bool hasUI = m_uiCapturedThisFrame.exchange(false, std::memory_order_relaxed);
 
@@ -6079,9 +8872,13 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     // MODE 0: Opaque Cinema Quad Fallback (Splash / No 3D World / Forced F9)
     // ------------------------------------------------------------------------
     if (!wantFullVR) {
+        m_dualLeftCaptured.store(false, std::memory_order_relaxed);
+        m_dualLeftWorldRendered.store(false, std::memory_order_relaxed);
+        m_dualLeftDepthValid.store(false, std::memory_order_relaxed);
         if (m_frameActive) {
             EndXRFrameEmpty();
             m_aerCaptured[0] = m_aerCaptured[1] = false;
+            m_aerDepthCaptured[0] = m_aerDepthCaptured[1] = false;
             m_aerStaleCount = 0;
             m_aerHadUI = false;
         }
@@ -6089,7 +8886,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         if (!BeginNextXRFrame()) return;
 
         if (!m_ctrlSyncedThisFrame) {
-            UpdateControllers(inRace, true, m_quadAnchorPose, qw, qh);
+            UpdateControllers(inRace, inShootMania, true, m_quadAnchorPose, qw, qh);
             m_ctrlSyncedThisFrame = true;
         }
 
@@ -6100,9 +8897,10 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
         XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad settingsQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerQuad perfQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerProjection ctrlProjLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
         XrCompositionLayerProjectionView ctrlProjViews[2] = {};
-        const XrCompositionLayerBaseHeader* layers[4] = {};
+        const XrCompositionLayerBaseHeader* layers[6] = {};
         uint32_t layerCount = 0;
 
         const bool effCursorVis = !settingsOpen && (cursorVisible || m_laserHitValid);
@@ -6116,7 +8914,8 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 m_d3d11Context->CopyResource(m_copyTex, gameBackBuffer);
             }
             if (BlitUIQuadToSwapchain(m_quadSwapchain, m_copySRV, bbDesc.Width, bbDesc.Height,
-                                      effCursorU, effCursorV, effCursorVis, true, m_laserHitValid)) {
+                                      effCursorU, effCursorV, effCursorVis, true, m_laserHitValid,
+                                      0.0f, 0.0f, 1.0f, 1.0f, false, false, false, fadeBlack)) {
                 quadLayer.layerFlags = 0;
                 quadLayer.space = m_localSpace;
                 quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -6147,7 +8946,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                     XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
                     m_xrReleaseSwapchainImage(m_settingsSwapchain.handle, &rel);
                     if (renderedSettings) {
-                        constexpr float kPanelW = 1.15f;
+                        constexpr float kPanelW = 1.22f;
                         constexpr float kPanelH = kPanelW * (static_cast<float>(VRSettingsUI::kHeight) / static_cast<float>(VRSettingsUI::kWidth));
                         settingsQuadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                         settingsQuadLayer.space = m_localSpace;
@@ -6164,19 +8963,29 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                     }
                 }
             }
+        }
 
-            if (allowCtrlOverlay) {
-                XrView latched[2] = {};
-                bool havePose = false;
-                {
-                    std::lock_guard<std::mutex> lock(m_poseMutex);
-                    havePose = m_hasValidPose;
-                    latched[0] = m_latchedViews[0];
-                    latched[1] = m_latchedViews[1];
-                }
-                if (havePose && RenderControllerOverlayLayer(latched, ctrlProjLayer, ctrlProjViews)) {
-                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ctrlProjLayer);
-                }
+        EndAndPollGpuFrameTiming();
+        UpdatePerfTimingsOnSubmit();
+        if (cfgCopy.showPerfStats && m_frameState.shouldRender && layerCount < 5) {
+            const VRPerfMetrics perfMetrics = BuildPerfMetrics(cfgCopy);
+            const bool ruPerf = IsRussianUiEffective(cfgCopy.uiLanguage);
+            if (BuildPerfMonitorQuadLayer(perfMetrics, ruPerf, perfQuadLayer)) {
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&perfQuadLayer);
+            }
+        }
+
+        if (m_frameState.shouldRender && allowCtrlOverlay && layerCount < 6) {
+            XrView latched[2] = {};
+            bool havePose = false;
+            {
+                std::lock_guard<std::mutex> lock(m_poseMutex);
+                havePose = m_hasValidPose;
+                latched[0] = m_latchedViews[0];
+                latched[1] = m_latchedViews[1];
+            }
+            if (havePose && RenderControllerOverlayLayer(latched, ctrlProjLayer, ctrlProjViews)) {
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ctrlProjLayer);
             }
         }
 
@@ -6196,18 +9005,31 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     // ------------------------------------------------------------------------
     // MODE 1 & 2: Full 6DoF 3D Stereo Projection + Separated Transparent UI Quad
     // ------------------------------------------------------------------------
+    uint32_t eyeW = bbDesc.Width;
+    uint32_t eyeH = bbDesc.Height;
+    ComputeEyeSwapchainSize(bbDesc.Width, bbDesc.Height, cfgCopy.vrUpscalerMode, eyeW, eyeH);
+    const bool wantDepth = cfgCopy.enableXrDepthSubmit && IsDepthLayerSupported();
+
     if (m_frameActive &&
-        (m_eyeSwapchains[0].width != bbDesc.Width || m_eyeSwapchains[0].height != bbDesc.Height)) {
+        (m_eyeSwapchains[0].width != eyeW || m_eyeSwapchains[0].height != eyeH)) {
         EndXRFrameEmpty();
         m_aerCaptured[0] = m_aerCaptured[1] = false;
+        m_aerDepthCaptured[0] = m_aerDepthCaptured[1] = false;
         m_aerStaleCount = 0;
         m_aerHadUI = false;
     }
 
-    if (!EnsureSwapchain(m_eyeSwapchains[0], bbDesc.Width, bbDesc.Height, m_swapchainFormat) ||
-        !EnsureSwapchain(m_eyeSwapchains[1], bbDesc.Width, bbDesc.Height, m_swapchainFormat)) {
+    if (!EnsureSwapchain(m_eyeSwapchains[0], eyeW, eyeH, m_swapchainFormat) ||
+        !EnsureSwapchain(m_eyeSwapchains[1], eyeW, eyeH, m_swapchainFormat)) {
         if (m_frameActive) EndXRFrameEmpty();
         return;
+    }
+
+    bool haveDepthSwapchains = false;
+    if (wantDepth) {
+        haveDepthSwapchains =
+            EnsureDepthSwapchain(m_depthSwapchains[0], eyeW, eyeH, m_depthSwapchainFormat) &&
+            EnsureDepthSwapchain(m_depthSwapchains[1], eyeW, eyeH, m_depthSwapchainFormat);
     }
 
     if (!m_frameActive) {
@@ -6218,8 +9040,47 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             m_appliedEye = 0xFFFFFFFFu;
         }
         m_aerCaptured[0] = m_aerCaptured[1] = false;
+        m_aerDepthCaptured[0] = m_aerDepthCaptured[1] = false;
         m_aerStaleCount = 0;
         m_aerHadUI = false;
+    }
+
+    if (inShootMania && smUiCursorMode) {
+        if (!m_smUiQuadAnchored) {
+            XrVector3f hp{};
+            XrQuaternionf q{ 0.0f, 0.0f, 0.0f, 1.0f };
+            bool hasPose = false;
+            {
+                std::lock_guard<std::mutex> lock(m_poseMutex);
+                hasPose = m_hasValidPose;
+                hp = m_headPos;
+                q = m_headQuat;
+            }
+            if (hasPose) {
+                float fwdX = -2.0f * (q.x * q.z + q.w * q.y);
+                float fwdZ = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+                float len = std::sqrt(fwdX * fwdX + fwdZ * fwdZ);
+                if (len < 1e-4f) {
+                    fwdX = 0.0f;
+                    fwdZ = -1.0f;
+                } else {
+                    fwdX /= len;
+                    fwdZ /= len;
+                }
+                const float yaw = std::atan2(-fwdX, -fwdZ);
+                const float dist = std::clamp(cfgCopy.quadDistance, 0.8f, 6.0f);
+                const float heightOff = std::clamp(cfgCopy.quadHeightOffset, -1.5f, 1.5f);
+                m_smUiQuadPose.orientation = { 0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw) };
+                m_smUiQuadPose.position = { hp.x + fwdX * dist, hp.y + heightOff, hp.z + fwdZ * dist };
+                m_smUiQuadAnchored = true;
+                if (!m_quadAnchorInitialized) {
+                    m_quadAnchorPose = m_smUiQuadPose;
+                    m_quadAnchorInitialized = true;
+                }
+            }
+        }
+    } else {
+        m_smUiQuadAnchored = false;
     }
 
     XrPosef menuQuadPose = m_quadAnchorPose;
@@ -6227,32 +9088,51 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     float menuQuadH = qh;
     if (inEditor) {
         ComputeEditorQuadGeometry(qw, qh, menuQuadPose, menuQuadW, menuQuadH);
-    } else if (!inRace) {
+    } else if (inShootMania && smUiCursorMode && m_smUiQuadAnchored) {
+        menuQuadPose = m_smUiQuadPose;
+        menuQuadW = qw;
+        menuQuadH = qh;
+    } else if (!inRace && !inShootMania) {
         ComputeMenuQuadGeometry(qw, qh, menuQuadPose, menuQuadW, menuQuadH);
     }
 
+    const bool quadInteractive = (!inRace && !inShootMania) || (inShootMania && smUiCursorMode) || settingsOpen;
     if (!m_ctrlSyncedThisFrame) {
-        UpdateControllers(inRace, !inRace, menuQuadPose, menuQuadW, menuQuadH);
+        UpdateControllers(inRace, inShootMania, quadInteractive, menuQuadPose, menuQuadW, menuQuadH);
         m_ctrlSyncedThisFrame = true;
     }
 
+    const bool dualLeftReady = m_dualLeftCaptured.exchange(false, std::memory_order_acq_rel);
+    m_dualLeftWorldRendered.store(false, std::memory_order_relaxed);
+    const bool useDualFrame = dualLeftReady &&
+                              (cfgCopy.stereoMethod == VR_STEREO_DUAL_EYE) &&
+                              m_dualLeftSRV != nullptr &&
+                              m_dualLeftW == bbDesc.Width && m_dualLeftH == bbDesc.Height;
+
     uint32_t eye = 0;
     XrView currentView{};
+    XrView leftViewDual{};
     {
         std::lock_guard<std::mutex> lock(m_poseMutex);
-        if (m_appliedEye <= 1) {
-            eye = m_appliedEye;
+        if (useDualFrame) {
+            eye = 1u;
+            currentView = m_latchedViews[1];
+            leftViewDual = m_dualLeftView;
         } else {
-            eye = (m_targetEye <= 1) ? m_targetEye : 0;
+            if (m_appliedEye <= 1) {
+                eye = m_appliedEye;
+            } else {
+                eye = (m_targetEye <= 1) ? m_targetEye : 0;
+            }
+            currentView = m_latchedViews[eye];
         }
-        currentView = m_latchedViews[eye];
         m_appliedEye = 0xFFFFFFFFu;
     }
 
     ID3D11ShaderResourceView* worldEyeSRV = nullptr;
     if (m_frameState.shouldRender) {
         if ((cfgCopy.desktopMirrorMode == VR_MIRROR_STABILIZED || cfgCopy.desktopMirrorMode == VR_MIRROR_SINGLE_EYE) &&
-            (eye == 1u || !m_mirrorHasFrame) &&
+            (useDualFrame || eye == 1u || !m_mirrorHasFrame) &&
             EnsureMirrorTexture(bbDesc, m_ovBbFmt)) {
             if (bbDesc.SampleDesc.Count > 1) {
                 m_d3d11Context->ResolveSubresource(m_mirrorTex, 0, gameBackBuffer, 0, bbDesc.Format);
@@ -6275,37 +9155,80 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             worldEyeSRV = m_copySRV;
         }
 
-        if (worldEyeSRV && BlitSRVToSwapchain(m_eyeSwapchains[eye], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
-                                              vigStrength, vigInner, vigOuter,
-                                              cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height)) {
-            m_aerViews[eye] = currentView;
-            m_aerCaptured[eye] = true;
+        if (useDualFrame) {
+            m_aerCaptured[0] = false;
+            m_aerCaptured[1] = false;
+            m_aerDepthCaptured[0] = false;
+            m_aerDepthCaptured[1] = false;
+            m_aerStaleCount = 0;
+            if (m_dualLeftSRV && BlitSRVToSwapchain(m_eyeSwapchains[0], m_dualLeftSRV, 0.0f, 0.0f, 1.0f, 1.0f,
+                                                     vigStrength, vigInner, vigOuter,
+                                                     cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
+                                                     cfgCopy.vrUpscalerMode)) {
+                m_aerViews[0] = leftViewDual;
+                m_aerCaptured[0] = true;
+            }
+            if (worldEyeSRV && BlitSRVToSwapchain(m_eyeSwapchains[1], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
+                                                  vigStrength, vigInner, vigOuter,
+                                                  cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
+                                                  cfgCopy.vrUpscalerMode)) {
+                m_aerViews[1] = currentView;
+                m_aerCaptured[1] = true;
+            }
+            if (haveDepthSwapchains && m_aerCaptured[0] && m_aerCaptured[1]) {
+                if (m_dualLeftDepthValid.exchange(false, std::memory_order_acq_rel) && m_dualLeftDepthSRV) {
+                    if (BlitDepthSRVToDepthSwapchain(m_depthSwapchains[0], m_dualLeftDepthSRV,
+                                                     m_dualLeftDepthW, m_dualLeftDepthH, false, false)) {
+                        m_aerDepthNearZ[0] = m_dualLeftDepthNearZ;
+                        m_aerDepthFarZ[0] = m_dualLeftDepthFarZ;
+                        m_aerDepthCaptured[0] = true;
+                    }
+                }
+                float nZ = 0.03f, fZ = 50000.0f;
+                if (CaptureLiveSceneDepthToSwapchain(m_depthSwapchains[1], nZ, fZ)) {
+                    m_aerDepthNearZ[1] = nZ;
+                    m_aerDepthFarZ[1] = fZ;
+                    m_aerDepthCaptured[1] = true;
+                }
+            } else {
+                m_dualLeftDepthValid.store(false, std::memory_order_relaxed);
+            }
+            if (!m_loggedFirstDualEye) {
+                m_loggedFirstDualEye = true;
+                LOG("Simultaneous Dual-Eye Stereo active (both L+R eyes rendered in same frame %ux%u)",
+                    bbDesc.Width, bbDesc.Height);
+            }
+        } else {
+            m_dualLeftDepthValid.store(false, std::memory_order_relaxed);
+            if (worldEyeSRV && BlitSRVToSwapchain(m_eyeSwapchains[eye], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
+                                                  vigStrength, vigInner, vigOuter,
+                                                  cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
+                                                  cfgCopy.vrUpscalerMode)) {
+                m_aerViews[eye] = currentView;
+                m_aerCaptured[eye] = true;
+                if (haveDepthSwapchains) {
+                    float nZ = 0.03f, fZ = 50000.0f;
+                    if (CaptureLiveSceneDepthToSwapchain(m_depthSwapchains[eye], nZ, fZ)) {
+                        m_aerDepthNearZ[eye] = nZ;
+                        m_aerDepthFarZ[eye] = fZ;
+                        m_aerDepthCaptured[eye] = true;
+                    }
+                }
+            }
         }
     }
 
-    m_aerHadUI = m_aerHadUI || (hasUI && m_uiCleanSRV != nullptr);
+    m_aerHadUI = useDualFrame ? (hasUI && m_uiCleanSRV != nullptr)
+                              : (m_aerHadUI || (hasUI && m_uiCleanSRV != nullptr));
     ++m_aerStaleCount;
 
     if ((m_aerCaptured[0] && m_aerCaptured[1]) || !m_frameState.shouldRender || m_aerStaleCount >= 2) {
-        {
-            LARGE_INTEGER qpcNow{}, qpcFreq{};
-            QueryPerformanceCounter(&qpcNow);
-            QueryPerformanceFrequency(&qpcFreq);
-            if (m_perfLastFrameQpc.QuadPart != 0 && qpcFreq.QuadPart > 0) {
-                const double dtMs = static_cast<double>(qpcNow.QuadPart - m_perfLastFrameQpc.QuadPart) * 1000.0 /
-                                    static_cast<double>(qpcFreq.QuadPart);
-                const float clampedMs = std::clamp(static_cast<float>(dtMs), 1.0f, 250.0f);
-                if (m_smoothedFrameMs <= 0.01f) {
-                    m_smoothedFrameMs = clampedMs;
-                } else {
-                    m_smoothedFrameMs += (clampedMs - m_smoothedFrameMs) * 0.10f;
-                }
-                m_smoothedFps = (m_smoothedFrameMs > 0.1f) ? (1000.0f / m_smoothedFrameMs) : 0.0f;
-            }
-            m_perfLastFrameQpc = qpcNow;
-        }
+        EndAndPollGpuFrameTiming();
+        UpdatePerfTimingsOnSubmit();
+        const VRPerfMetrics perfMetrics = BuildPerfMetrics(cfgCopy);
 
         XrCompositionLayerProjectionView projViews[2] = {};
+        XrCompositionLayerDepthInfoKHR depthInfos[2] = {};
         XrCompositionLayerProjection projLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
         XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad overlayQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
@@ -6314,31 +9237,61 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             hudQuadLayers[p] = { XR_TYPE_COMPOSITION_LAYER_QUAD };
         }
         XrCompositionLayerQuad settingsQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerQuad rearMirrorQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerQuad perfQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerProjection ctrlProjLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
         XrCompositionLayerProjectionView ctrlProjViews[2] = {};
-        const XrCompositionLayerBaseHeader* layers[16] = {};
+        const XrCompositionLayerBaseHeader* layers[20] = {};
         uint32_t layerCount = 0;
 
         if (m_frameState.shouldRender) {
+            const bool attachDepth = wantDepth && m_depthRuntimeOk &&
+                m_depthSwapchains[0].handle != XR_NULL_HANDLE &&
+                m_depthSwapchains[1].handle != XR_NULL_HANDLE &&
+                m_aerDepthCaptured[0] && m_aerDepthCaptured[1];
             for (int e = 0; e < 2; ++e) {
                 if (!m_aerCaptured[e]) {
                     if (worldEyeSRV) {
                         BlitSRVToSwapchain(m_eyeSwapchains[e], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
                                            vigStrength, vigInner, vigOuter,
-                                           cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height);
+                                           cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
+                                           cfgCopy.vrUpscalerMode);
                     }
                     std::lock_guard<std::mutex> lock(m_poseMutex);
                     m_aerViews[e] = m_latchedViews[e];
                 }
                 projViews[e].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+                projViews[e].next = nullptr;
                 projViews[e].pose = m_aerViews[e].pose;
                 projViews[e].fov = m_aerViews[e].fov;
                 projViews[e].subImage.swapchain = m_eyeSwapchains[e].handle;
                 projViews[e].subImage.imageRect.offset = { 0, 0 };
                 projViews[e].subImage.imageRect.extent = {
-                    static_cast<int32_t>(bbDesc.Width),
-                    static_cast<int32_t>(bbDesc.Height)
+                    static_cast<int32_t>(m_eyeSwapchains[e].width),
+                    static_cast<int32_t>(m_eyeSwapchains[e].height)
                 };
+                if (attachDepth) {
+                    depthInfos[e] = { XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR };
+                    depthInfos[e].next = nullptr;
+                    depthInfos[e].subImage.swapchain = m_depthSwapchains[e].handle;
+                    depthInfos[e].subImage.imageRect.offset = { 0, 0 };
+                    depthInfos[e].subImage.imageRect.extent = {
+                        static_cast<int32_t>(m_depthSwapchains[e].width),
+                        static_cast<int32_t>(m_depthSwapchains[e].height)
+                    };
+                    depthInfos[e].subImage.imageArrayIndex = 0;
+                    depthInfos[e].minDepth = 0.0f;
+                    depthInfos[e].maxDepth = 1.0f;
+                    depthInfos[e].nearZ = (std::max)(0.01f, m_aerDepthNearZ[e]);
+                    depthInfos[e].farZ = (std::max)(depthInfos[e].nearZ + 1.0f, m_aerDepthFarZ[e]);
+                    projViews[e].next = &depthInfos[e];
+                }
+            }
+            if (attachDepth && !m_loggedFirstDepthSubmit) {
+                m_loggedFirstDepthSubmit = true;
+                LOG("OpenXR Depth Submission active (XR_KHR_composition_layer_depth, nearZ=%.3f, farZ=%.1f, %ux%u)",
+                    depthInfos[0].nearZ, depthInfos[0].farZ,
+                    m_depthSwapchains[0].width, m_depthSwapchains[0].height);
             }
             projLayer.space = m_localSpace;
             projLayer.viewCount = 2;
@@ -6347,11 +9300,16 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
             if (inEditor) {
                 ComputeEditorQuadGeometry(qw, qh, menuQuadPose, menuQuadW, menuQuadH);
-            } else if (!inRace) {
+            } else if (inShootMania && smUiCursorMode && m_smUiQuadAnchored) {
+                menuQuadPose = m_smUiQuadPose;
+                menuQuadW = qw;
+                menuQuadH = qh;
+            } else if (!inRace && !inShootMania) {
                 ComputeMenuQuadGeometry(qw, qh, menuQuadPose, menuQuadW, menuQuadH);
             }
 
-            if (!settingsOpen && !inRace && !inEditor && m_actionsInitialized && m_sessionState == XR_SESSION_STATE_FOCUSED) {
+            if (!settingsOpen && ((!inRace && !inShootMania && !inEditor) || (inShootMania && smUiCursorMode)) &&
+                m_actionsInitialized && m_sessionState == XR_SESSION_STATE_FOCUSED) {
                 if (enableControllers) {
                     UpdateLaserPointer(true, menuQuadPose, menuQuadW, menuQuadH, m_lastTrigL, m_lastTrigR);
                 }
@@ -6359,10 +9317,12 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
             const EditorPanelLayout edPanel = inEditor ? m_activeEditorPanel : EditorPanelLayout{};
             const bool editorWorldAiming = inEditor && IsEditorWorldPickActive();
-            const bool effCursorVis = !settingsOpen && ((!inRace && m_laserHitValid) || (!editorWorldAiming && cursorVisible));
-            const float effCursorU = (!inRace && m_laserHitValid) ? m_laserU : cursorU;
-            const float effCursorV = (!inRace && m_laserHitValid) ? m_laserV : cursorV;
-            const bool effIsLaser = (!inRace && m_laserHitValid);
+            const bool show2dLaser = (!inRace && !inShootMania) || (inShootMania && smUiCursorMode);
+            const bool effCursorVis = !settingsOpen &&
+                ((show2dLaser && m_laserHitValid) || (!editorWorldAiming && !(inShootMania && !smUiCursorMode) && cursorVisible));
+            const float effCursorU = (show2dLaser && m_laserHitValid) ? m_laserU : cursorU;
+            const float effCursorV = (show2dLaser && m_laserHitValid) ? m_laserV : cursorV;
+            const bool effIsLaser = (show2dLaser && m_laserHitValid);
 
             const bool editorUiWanted = !inEditor || edPanel.visible;
             const bool restoreStd2d = cockpitRestrictedOut && cfgCopy.autoRestoreHudOutsideCockpit;
@@ -6381,7 +9341,22 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             } else {
                 m_lastLoggedRaceUiSuppress = -1;
             }
-            const bool submitUiQuad = editorUiWanted && !suppressStandardRaceUi &&
+            const bool suppressStandardSmUi = inShootMania && !smUiCursorMode && cfgCopy.smHideStandardHud &&
+                                              smHud.valid && smHud.isCleanCombat;
+            if (inShootMania && cfgCopy.smHideStandardHud) {
+                const int curSup = suppressStandardSmUi ? 1 : 0;
+                if (curSup != m_lastLoggedSmUiSuppress) {
+                    m_lastLoggedSmUiSuppress = curSup;
+                    LOG("ShootMania 2D UI suppression -> %s (valid=%d clean=%d spawned=%d uiSeq=%d scoreVis=%d tab=%d menu=%u)",
+                        curSup ? "HIDDEN" : "VISIBLE",
+                        smHud.valid ? 1 : 0, smHud.isCleanCombat ? 1 : 0, smHud.isSpawned ? 1 : 0,
+                        smHud.uiSequence, smHud.scoreTableVis,
+                        smHud.tabScoreboardHeld ? 1 : 0, smHud.inGameMenuFlags);
+                }
+            } else {
+                m_lastLoggedSmUiSuppress = -1;
+            }
+            const bool submitUiQuad = editorUiWanted && !suppressStandardRaceUi && !suppressStandardSmUi &&
                                       ((m_aerHadUI && m_uiCleanSRV != nullptr) || effCursorVis);
             if (submitUiQuad && EnsureSwapchain(m_quadSwapchain, bbDesc.Width, bbDesc.Height, m_swapchainFormat)) {
                 ID3D11ShaderResourceView* uiSrc = m_aerHadUI ? m_uiCleanSRV : nullptr;
@@ -6395,7 +9370,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 if (BlitUIQuadToSwapchain(m_quadSwapchain, uiSrc, bbDesc.Width, bbDesc.Height,
                                           effCursorU, effCursorV, effCursorVis, false, effIsLaser,
                                           blitUMin, blitVMin, blitUSize, blitVSize,
-                                          blitSlate, blitGrab, blitDrag)) {
+                                          blitSlate, blitGrab, blitDrag, fadeBlack)) {
                     quadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                     quadLayer.subImage.swapchain = m_quadSwapchain.handle;
@@ -6409,11 +9384,11 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                         quadLayer.space = m_localSpace;
                         quadLayer.pose = edPanel.pose;
                         quadLayer.size = { edPanel.width, edPanel.height };
-                    } else if (!inRace) {
+                    } else if (!inRace && (!inShootMania || smUiCursorMode)) {
                         quadLayer.space = m_localSpace;
                         quadLayer.pose = menuQuadPose;
                         quadLayer.size = { menuQuadW, menuQuadH };
-                    } else if (hudHeadLocked && m_viewSpace != XR_NULL_HANDLE) {
+                    } else if ((inShootMania || hudHeadLocked) && m_viewSpace != XR_NULL_HANDLE) {
                         float hw = std::clamp(hudWidth, 0.6f, 5.0f);
                         float hDist = std::clamp(hudDistance, 0.8f, 5.0f);
                         float hOffY = std::clamp(hudHeightOffset, -1.0f, 1.0f);
@@ -6445,11 +9420,37 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             }
 
             if (inRace) {
+                if (!inTabletop && showRearMirror &&
+                    m_rearMirrorHasFrame.load(std::memory_order_acquire) && m_rearMirrorSRV != nullptr &&
+                    EnsureSwapchain(m_rearMirrorSwapchain, kRearMirrorW, kRearMirrorH, m_swapchainFormat)) {
+                    if (BlitRearMirrorToSwapchain(m_rearMirrorSwapchain, m_rearMirrorSRV,
+                                                  reposMode == REPOS_MODE_MIRROR, fadeBlack) &&
+                        layerCount < 16) {
+                        const float mw = std::clamp(cfgCopy.mirrorPose.width, 0.16f, 0.70f);
+                        rearMirrorQuadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                        rearMirrorQuadLayer.space = m_localSpace;
+                        rearMirrorQuadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                        rearMirrorQuadLayer.subImage.swapchain = m_rearMirrorSwapchain.handle;
+                        rearMirrorQuadLayer.subImage.imageRect.offset = { 0, 0 };
+                        rearMirrorQuadLayer.subImage.imageRect.extent = {
+                            static_cast<int32_t>(kRearMirrorW),
+                            static_cast<int32_t>(kRearMirrorH)
+                        };
+                        rearMirrorQuadLayer.pose = (reposMode == REPOS_MODE_MIRROR)
+                            ? m_reposLivePose : ComputeMirrorPose(cfgCopy);
+                        rearMirrorQuadLayer.size = {
+                            mw,
+                            mw * (static_cast<float>(kRearMirrorH) / static_cast<float>(kRearMirrorW))
+                        };
+                        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&rearMirrorQuadLayer);
+                    }
+                }
                 const bool isSrgb = IsSrgbFormat(m_swapchainFormat);
                 const bool ru = IsRussianUiEffective(cfgCopy.uiLanguage);
                 const ULONGLONG nowSplitMs = GetTickCount64();
                 for (int p = 0; p < HUD_PANEL_COUNT; ++p) {
                     const bool isReposThis = (reposMode == (p + 1));
+                    if (inTabletop && !isReposThis) continue;
                     if ((!cfgCopy.hudPanelEnabled[p] || cockpitRestrictedOut) && !isReposThis) continue;
                     if (p == HUD_PANEL_SPLIT_BAR && !isReposThis) {
                         const bool splitVisible = raceHud.valid && (raceHud.lastCpCrossMs != 0) &&
@@ -6469,12 +9470,12 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                         if (XR_SUCCEEDED(m_xrWaitSwapchainImage(m_hudSwapchains[p].handle, &wt))) {
                             renderedPanel = VRCockpitOverlay::Get().RenderRacePanelToRTV(
                                 p, m_hudSwapchains[p].rtvs[oImgIdx], VRCockpitOverlay::kWidth, VRCockpitOverlay::kHeight,
-                                isSrgb, tel, raceHud, ru, cfgCopy.showPerfStats, m_smoothedFps, m_smoothedFrameMs,
+                                isSrgb, tel, raceHud, ru, cfgCopy.showPerfStats, perfMetrics,
                                 isReposThis, cfgCopy.hudPanelOpacity, cfgCopy.hudMinimalStyle);
                         }
                         XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
                         m_xrReleaseSwapchainImage(m_hudSwapchains[p].handle, &rel);
-                        if (renderedPanel && layerCount < 14) {
+                        if (renderedPanel && layerCount < 15) {
                             const float pw = std::clamp(cfgCopy.hudPanels[p].width, 0.16f, 1.00f);
                             hudQuadLayers[p].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                             hudQuadLayers[p].space = m_localSpace;
@@ -6486,6 +9487,54 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                                 static_cast<int32_t>(VRCockpitOverlay::kHeight)
                             };
                             hudQuadLayers[p].pose = isReposThis ? m_reposLivePose : ComputeHudPanelPose(cfgCopy, p);
+                            hudQuadLayers[p].size = { pw, pw * 0.5f };
+                            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hudQuadLayers[p]);
+                        }
+                    }
+                }
+            } else if (inShootMania) {
+                const bool isSrgb = IsSrgbFormat(m_swapchainFormat);
+                const bool ru = IsRussianUiEffective(cfgCopy.uiLanguage);
+                for (int p = 0; p < SM_HUD_PANEL_COUNT; ++p) {
+                    const bool isReposThis = (reposMode == (REPOS_MODE_SM_HUD_BASE + p));
+                    if (!isReposThis && (smUiCursorMode || !cfgCopy.smHudPanelEnabled[p])) continue;
+                    if (!isReposThis && smHud.valid && !smHud.isSpawned) continue;
+                    if (!EnsureSwapchain(m_hudSwapchains[p], VRCockpitOverlay::kWidth, VRCockpitOverlay::kHeight, m_swapchainFormat)) {
+                        continue;
+                    }
+                    uint32_t oImgIdx = 0;
+                    XrSwapchainImageAcquireInfo acq{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+                    if (XR_SUCCEEDED(m_xrAcquireSwapchainImage(m_hudSwapchains[p].handle, &acq, &oImgIdx))) {
+                        XrSwapchainImageWaitInfo wt{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+                        wt.timeout = XR_INFINITE_DURATION;
+                        bool renderedPanel = false;
+                        if (XR_SUCCEEDED(m_xrWaitSwapchainImage(m_hudSwapchains[p].handle, &wt))) {
+                            renderedPanel = VRCockpitOverlay::Get().RenderSmPanelToRTV(
+                                p, m_hudSwapchains[p].rtvs[oImgIdx], VRCockpitOverlay::kWidth, VRCockpitOverlay::kHeight,
+                                isSrgb, smHud, ru, cfgCopy.showPerfStats, perfMetrics,
+                                isReposThis, cfgCopy.smHudOpacity, cfgCopy.smHudMinimalStyle);
+                        }
+                        XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                        m_xrReleaseSwapchainImage(m_hudSwapchains[p].handle, &rel);
+                        if (renderedPanel && layerCount < 15) {
+                            const int anchor = std::clamp(cfgCopy.smHudPanelAnchor[p], 0, SM_HUD_ANCHOR_COUNT - 1);
+                            const float minW = (anchor == SM_HUD_ANCHOR_HEAD) ? 0.14f : 0.08f;
+                            const float maxW = (anchor == SM_HUD_ANCHOR_HEAD) ? 0.85f : 0.45f;
+                            const float pw = std::clamp(cfgCopy.smHudPanels[p].width, minW, maxW);
+                            bool useViewSpace = false;
+                            const XrPosef panelPose = isReposThis ? m_reposLivePose
+                                                                 : ComputeSmHudPanelPose(cfgCopy, p, false, useViewSpace);
+                            hudQuadLayers[p].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                            hudQuadLayers[p].space = (useViewSpace && !isReposThis && m_viewSpace != XR_NULL_HANDLE)
+                                ? m_viewSpace : m_localSpace;
+                            hudQuadLayers[p].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                            hudQuadLayers[p].subImage.swapchain = m_hudSwapchains[p].handle;
+                            hudQuadLayers[p].subImage.imageRect.offset = { 0, 0 };
+                            hudQuadLayers[p].subImage.imageRect.extent = {
+                                static_cast<int32_t>(VRCockpitOverlay::kWidth),
+                                static_cast<int32_t>(VRCockpitOverlay::kHeight)
+                            };
+                            hudQuadLayers[p].pose = panelPose;
                             hudQuadLayers[p].size = { pw, pw * 0.5f };
                             layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hudQuadLayers[p]);
                         }
@@ -6564,7 +9613,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                     XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
                     m_xrReleaseSwapchainImage(m_settingsSwapchain.handle, &rel);
                     if (renderedSettings) {
-                        constexpr float kPanelW = 1.15f;
+                        constexpr float kPanelW = 1.22f;
                         constexpr float kPanelH = kPanelW * (static_cast<float>(VRSettingsUI::kHeight) / static_cast<float>(VRSettingsUI::kWidth));
                         settingsQuadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                         settingsQuadLayer.space = m_localSpace;
@@ -6582,7 +9631,17 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 }
             }
 
-            if (allowCtrlOverlay && RenderControllerOverlayLayer(m_aerViews, ctrlProjLayer, ctrlProjViews)) {
+            if (cfgCopy.showPerfStats && layerCount < 19) {
+                const bool ruPerf = IsRussianUiEffective(cfgCopy.uiLanguage);
+                if (BuildPerfMonitorQuadLayer(perfMetrics, ruPerf, perfQuadLayer)) {
+                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&perfQuadLayer);
+                }
+            }
+
+            const bool hideCtrlForWheelHands = !inTabletop && showAirWheelOverlay &&
+                cfgCopy.airWheelShowHands && (reposMode != REPOS_MODE_WHEEL) && !settingsOpen;
+            const bool hideCtrlShells = (showSmOrigHands && !(reposMode >= REPOS_MODE_SM_HUD_BASE && reposMode <= REPOS_MODE_SM_HUD_END)) || hideCtrlForWheelHands;
+            if (allowCtrlOverlay && layerCount < 20 && RenderControllerOverlayLayer(m_aerViews, ctrlProjLayer, ctrlProjViews, hideCtrlShells)) {
                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ctrlProjLayer);
             }
         }
@@ -6600,6 +9659,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             m_targetEye = 0;
             m_appliedEye = 0xFFFFFFFFu;
             m_aerCaptured[0] = m_aerCaptured[1] = false;
+            m_aerDepthCaptured[0] = m_aerDepthCaptured[1] = false;
             m_aerStaleCount = 0;
         }
     } else {

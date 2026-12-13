@@ -497,7 +497,7 @@ void VRCockpitOverlay::ApplyRoundedCardAlphaAndUploadLocked(int slot, float bgOp
 void VRCockpitOverlay::DrawRacePanelCanvasLocked(int panelId,
                                                    const VehicleTelemetry& tel,
                                                    const RaceHudData& hud,
-                                                   bool ru, bool showPerfStats, float fps, float frameMs,
+                                                   bool ru, bool showPerfStats, const VRPerfMetrics& perf,
                                                    bool repositioning,
                                                    float bgOpacity, bool minimalStyle) {
     RECT fullRc{ 0, 0, static_cast<LONG>(kWidth), static_cast<LONG>(kHeight) };
@@ -580,13 +580,24 @@ void VRCockpitOverlay::DrawRacePanelCanvasLocked(int panelId,
             RGB(145, 185, 215), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
 
     if (showPerfStats) {
-        wchar_t perfBuf[48] = {};
-        swprintf_s(perfBuf, L"%d FPS  •  %.1f ms",
-                   static_cast<int>(std::lround((std::max)(fps, 0.0f))),
-                   (std::max)(frameMs, 0.0f));
-        COLORREF perfCol = (fps >= 70.0f) ? RGB(95, 238, 165)
-                         : ((fps >= 45.0f) ? RGB(248, 206, 75) : RGB(255, 105, 95));
-        drawTxt(m_fontSmall, { 30, 132, 304, 156 }, perfBuf,
+        wchar_t perfBuf[64] = {};
+        const wchar_t* tag = perf.reprojecting
+            ? L"REPROJ"
+            : (perf.dualEyeActive ? L"DUAL" : L"AER");
+        const int fpsInt = static_cast<int>(std::lround((std::max)(perf.fps, 0.0f)));
+        if (perf.gpuValid) {
+            swprintf_s(perfBuf, L"%d FPS • C:%.1f G:%.1f • %ls",
+                       fpsInt, (std::max)(perf.cpuMs, 0.0f), (std::max)(perf.gpuMs, 0.0f), tag);
+        } else {
+            swprintf_s(perfBuf, L"%d FPS • %.1f ms • %ls",
+                       fpsInt, (std::max)(perf.frameMs, 0.0f), tag);
+        }
+        const float targetFps = (perf.targetMs > 1.0f) ? (1000.0f / perf.targetMs) : 90.0f;
+        COLORREF perfCol = perf.reprojecting
+            ? RGB(255, 110, 90)
+            : ((perf.fps >= targetFps * 0.90f) ? RGB(95, 238, 165)
+                                               : ((perf.fps >= 45.0f) ? RGB(248, 206, 75) : RGB(255, 105, 95)));
+        drawTxt(m_fontSmall, { 28, 132, 310, 156 }, perfBuf,
                 perfCol, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
     } else if (tel.carModelName[0] != '\0') {
         std::wstring mW(tel.carModelName, tel.carModelName + strlen(tel.carModelName));
@@ -1301,6 +1312,119 @@ void VRCockpitOverlay::DrawEditorHintsCanvasLocked(EditorKind kind, bool ru, boo
     ApplyRoundedCardAlphaAndUploadLocked(HUD_PANEL_COUNT);
 }
 
+void VRCockpitOverlay::DrawPerfMonitorCanvasLocked(const VRPerfMetrics& perf, bool ru) {
+    RECT fullRc{ 0, 0, static_cast<LONG>(kWidth), static_cast<LONG>(kHeight) };
+    HBRUSH bgBr = CreateSolidBrush(RGB(12, 18, 28));
+    FillRect(m_dibDC, &fullRc, bgBr);
+    DeleteObject(bgBr);
+
+    const float targetMs = (perf.targetMs > 1.0f) ? perf.targetMs : 11.11f;
+    const float targetFps = 1000.0f / targetMs;
+    const COLORREF outerBdr = perf.reprojecting ? RGB(245, 112, 62) : RGB(52, 212, 148);
+    DrawBox(m_dibDC, { 1, 1, static_cast<LONG>(kWidth - 1), static_cast<LONG>(kHeight - 1) },
+            RGB(12, 18, 28), outerBdr, 28);
+
+    // 1) Top Row: Big FPS box + Stereo Mode pill + Reprojection Status pill (y = 14..78)
+    DrawBox(m_dibDC, { 16, 14, 212, 78 }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+    wchar_t fpsBuf[16] = {};
+    swprintf_s(fpsBuf, L"%d", static_cast<int>(std::lround((std::max)(perf.fps, 0.0f))));
+    const COLORREF fpsCol = perf.reprojecting
+        ? RGB(255, 115, 88)
+        : ((perf.fps >= targetFps * 0.90f) ? RGB(95, 242, 165)
+                                           : ((perf.fps >= targetFps * 0.65f) ? RGB(248, 206, 75) : RGB(255, 105, 95)));
+    DrawStr(m_dibDC, m_fontChrono, { 20, 12, 140, 78 }, fpsBuf, fpsCol, DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+    DrawStr(m_dibDC, m_fontTitle, { 146, 26, 206, 66 }, L"FPS", RGB(145, 185, 220), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+    // Stereo Mode pill
+    DrawBox(m_dibDC, { 222, 14, 356, 78 }, RGB(17, 26, 40),
+            perf.dualEyeActive ? RGB(54, 195, 245) : RGB(215, 165, 52), 12);
+    DrawStr(m_dibDC, m_fontSmall, { 228, 18, 350, 38 },
+            ru ? L"СТЕРЕО" : L"STEREO", RGB(145, 180, 210), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    DrawStr(m_dibDC, m_fontTitle, { 228, 38, 350, 72 },
+            perf.dualEyeActive ? L"DUAL-EYE" : L"AER",
+            perf.dualEyeActive ? RGB(105, 226, 255) : RGB(248, 202, 76),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+    // Reprojection Status pill
+    DrawBox(m_dibDC, { 366, 14, 496, 78 },
+            perf.reprojecting ? RGB(42, 18, 18) : RGB(14, 32, 26),
+            perf.reprojecting ? RGB(245, 96, 68) : RGB(52, 210, 140), 12);
+    DrawStr(m_dibDC, m_fontSmall, { 372, 18, 490, 38 },
+            ru ? L"СИНХР." : L"SYNC", RGB(160, 190, 215), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    wchar_t syncBuf[24] = {};
+    if (perf.reprojecting) {
+        wcscpy_s(syncBuf, ru ? L"РЕПРОЕК." : L"REPROJ");
+    } else {
+        swprintf_s(syncBuf, L"OK %dHz", static_cast<int>(std::lround(targetFps)));
+    }
+    DrawStr(m_dibDC, m_fontTitle, { 370, 38, 492, 72 }, syncBuf,
+            perf.reprojecting ? RGB(255, 122, 92) : RGB(95, 242, 165),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+    auto pickMsColor = [&](float ms) -> COLORREF {
+        if (ms < targetMs * 0.75f) return RGB(95, 242, 165);
+        if (ms < targetMs)         return RGB(248, 206, 75);
+        return RGB(255, 110, 88);
+    };
+
+    // 2) Middle Row: CPU & GPU Frametimes (y = 88..174)
+    DrawBox(m_dibDC, { 16, 88, 250, 174 }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+    DrawStr(m_dibDC, m_fontRow, { 26, 94, 240, 118 },
+            ru ? L"CPU КАДР" : L"CPU FRAME", RGB(145, 185, 220), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    wchar_t cpuBuf[24] = {};
+    swprintf_s(cpuBuf, L"%.1f ms", (std::max)(perf.cpuMs, 0.0f));
+    DrawStr(m_dibDC, m_fontMed, { 26, 118, 240, 168 },
+            cpuBuf, pickMsColor(perf.cpuMs), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+    DrawBox(m_dibDC, { 262, 88, 496, 174 }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+    DrawStr(m_dibDC, m_fontRow, { 272, 94, 486, 118 },
+            ru ? L"GPU РЕНДЕР" : L"GPU RENDER", RGB(145, 185, 220), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    wchar_t gpuBuf[24] = {};
+    if (perf.gpuValid) {
+        swprintf_s(gpuBuf, L"%.1f ms", (std::max)(perf.gpuMs, 0.0f));
+    } else {
+        wcscpy_s(gpuBuf, L"--.- ms");
+    }
+    DrawStr(m_dibDC, m_fontMed, { 272, 118, 486, 168 },
+            gpuBuf, perf.gpuValid ? pickMsColor(perf.gpuMs) : RGB(130, 152, 176),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+    // 3) Bottom Row: Total Frame Time vs Target + Stacked CPU/GPU Budget Bar (y = 184..242)
+    DrawBox(m_dibDC, { 16, 184, 496, 242 }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+    wchar_t frameBuf[64] = {};
+    swprintf_s(frameBuf, ru ? L"КАДР: %.1f / %.1f ms" : L"FRAME: %.1f / %.1f ms",
+               (std::max)(perf.frameMs, 0.0f), targetMs);
+    DrawStr(m_dibDC, m_fontRow, { 28, 187, 484, 211 },
+            frameBuf, pickMsColor(perf.frameMs), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+    const int barX0 = 28;
+    const int barX1 = 484;
+    const int barW = barX1 - barX0;
+    const float maxScaleMs = targetMs * 1.5f;
+    DrawBox(m_dibDC, { barX0, 215, barX1, 233 }, RGB(14, 20, 30), RGB(42, 62, 88), 4);
+
+    const float cpuFrac = std::clamp(perf.cpuMs / maxScaleMs, 0.0f, 1.0f);
+    const int cpuPx = static_cast<int>(std::lround(cpuFrac * static_cast<float>(barW - 4)));
+    if (cpuPx > 0) {
+        DrawBox(m_dibDC, { barX0 + 2, 217, barX0 + 2 + cpuPx, 223 }, RGB(72, 208, 255), RGB(72, 208, 255), 0);
+    }
+
+    if (perf.gpuValid) {
+        const float gpuFrac = std::clamp(perf.gpuMs / maxScaleMs, 0.0f, 1.0f);
+        const int gpuPx = static_cast<int>(std::lround(gpuFrac * static_cast<float>(barW - 4)));
+        if (gpuPx > 0) {
+            const COLORREF gFill = pickMsColor(perf.gpuMs);
+            DrawBox(m_dibDC, { barX0 + 2, 225, barX0 + 2 + gpuPx, 231 }, gFill, gFill, 0);
+        }
+    }
+
+    // Target frametime budget vertical tick at 1.0 * targetMs (2/3 across bar)
+    const int tickX = barX0 + 2 + static_cast<int>(std::lround((targetMs / maxScaleMs) * static_cast<float>(barW - 4)));
+    DrawBox(m_dibDC, { tickX - 1, 213, tickX + 1, 235 }, RGB(240, 246, 255), RGB(240, 246, 255), 0);
+
+    ApplyRoundedCardAlphaAndUploadLocked(HUD_PANEL_COUNT + 1, 0.88f, false, false);
+}
+
 void VRCockpitOverlay::BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH, bool targetIsSrgb) {
     if (slot < 0 || slot >= kSlotCount) return;
     if (!m_context || !rtv || !m_vs || !m_ps || !m_slots[slot].tex || targetW == 0 || targetH == 0) return;
@@ -1343,7 +1467,7 @@ bool VRCockpitOverlay::RenderRacePanelToRTV(int panelId,
                                             uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
                                             const VehicleTelemetry& tel,
                                             const RaceHudData& hud,
-                                            bool ru, bool showPerfStats, float fps, float frameMs,
+                                            bool ru, bool showPerfStats, const VRPerfMetrics& perf,
                                             bool repositioning,
                                             float bgOpacity,
                                             bool minimalStyle) {
@@ -1358,6 +1482,9 @@ bool VRCockpitOverlay::RenderRacePanelToRTV(int panelId,
     const int targetMode = (panelId == HUD_PANEL_SPEED) ? 1 : (2 + panelId);
     int curA = 0, curB = 0, curC = 0;
     uint32_t curFlags = (showPerfStats ? 1u : 0u);
+    if (panelId == HUD_PANEL_SPEED && showPerfStats) {
+        curFlags |= (perf.dualEyeActive ? 16u : 0u) | (perf.reprojecting ? 32u : 0u) | (perf.gpuValid ? 64u : 0u);
+    }
     if (panelId == HUD_PANEL_SPEED) {
         curA = tel.engineGear;
         curB = tel.wheelsContact;
@@ -1406,7 +1533,7 @@ bool VRCockpitOverlay::RenderRacePanelToRTV(int panelId,
         (panelId == HUD_PANEL_SPEED || panelId == HUD_PANEL_TIMER || panelId == HUD_PANEL_COMPASS) ? 33ULL
         : ((panelId == HUD_PANEL_WHEELS) ? 50ULL : 120ULL);
     if (discreteChanged || (now - sc.lastRedrawMs) >= refreshMs) {
-        DrawRacePanelCanvasLocked(panelId, tel, hud, ru, showPerfStats, fps, frameMs, repositioning,
+        DrawRacePanelCanvasLocked(panelId, tel, hud, ru, showPerfStats, perf, repositioning,
                                   bgOpacity, minimalStyle);
         sc.lastMode = targetMode;
         sc.lastRedrawMs = now;
@@ -1449,5 +1576,454 @@ bool VRCockpitOverlay::RenderEditorHintsToRTV(ID3D11RenderTargetView* targetRTV,
     }
 
     BlitToRTV(HUD_PANEL_COUNT, targetRTV, targetW, targetH, targetIsSrgb);
+    return true;
+}
+
+bool VRCockpitOverlay::RenderPerfMonitorToRTV(ID3D11RenderTargetView* targetRTV,
+                                              uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                              const VRPerfMetrics& perf, bool ru) {
+    if (!targetRTV || targetW == 0 || targetH == 0) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SlotCache& sc = m_slots[HUD_PANEL_COUNT + 1];
+    if (!m_device || !m_context || !sc.tex) return false;
+
+    const ULONGLONG now = GetTickCount64();
+    const uint32_t curFlags =
+        (perf.dualEyeActive ? 1u : 0u) |
+        (perf.reprojecting ? 2u : 0u) |
+        (perf.gpuValid ? 4u : 0u);
+    if (sc.lastMode != 100 || sc.lastFlags != curFlags || sc.lastRu != ru || (now - sc.lastRedrawMs) >= 120ULL) {
+        DrawPerfMonitorCanvasLocked(perf, ru);
+        sc.lastMode = 100;
+        sc.lastFlags = curFlags;
+        sc.lastRu = ru;
+        sc.lastRedrawMs = now;
+    }
+
+    BlitToRTV(HUD_PANEL_COUNT + 1, targetRTV, targetW, targetH, targetIsSrgb);
+    return true;
+}
+
+namespace {
+
+void GetSmWeaponLabelAndColor(int32_t wpn, bool isAction, bool ru, const wchar_t*& outName, COLORREF& outCol) {
+    if (isAction) {
+        outName = ru ? L"НАВЫК" : L"ACTION";
+        outCol = RGB(255, 215, 85);
+        return;
+    }
+    switch (wpn) {
+        case SM_WPN_LASER:
+            outName = ru ? L"ЛАЗЕР" : L"LASER";
+            outCol = RGB(100, 240, 255);
+            break;
+        case SM_WPN_ROCKET:
+            outName = ru ? L"РАКЕТА" : L"ROCKET";
+            outCol = RGB(255, 165, 60);
+            break;
+        case SM_WPN_NUCLEUS:
+            outName = ru ? L"НУКЛЕУС" : L"NUCLEUS";
+            outCol = RGB(215, 125, 255);
+            break;
+        case SM_WPN_ARROW:
+            outName = ru ? L"СТРЕЛА" : L"ARROW";
+            outCol = RGB(90, 245, 140);
+            break;
+        case SM_WPN_MISSILE:
+            outName = ru ? L"РАКЕТА+" : L"MISSILE";
+            outCol = RGB(255, 105, 105);
+            break;
+        default:
+            outName = ru ? L"ОРУЖИЕ" : L"WEAPON";
+            outCol = RGB(165, 212, 255);
+            break;
+    }
+}
+
+void FormatSmTimerW(int32_t ms, bool countdown, wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (ms < 0) {
+        wcscpy_s(out, cap, L"--:--");
+        return;
+    }
+    if (countdown && ms < 15000) {
+        const int sec = ms / 1000;
+        const int tenths = (ms % 1000) / 100;
+        swprintf_s(out, cap, L"%d.%d", sec, tenths);
+        return;
+    }
+    const int64_t totalSec = static_cast<int64_t>(ms) / 1000;
+    const int sec = static_cast<int>(totalSec % 60);
+    const int64_t min = totalSec / 60;
+    if (min >= 60) {
+        const int hr = static_cast<int>(min / 60);
+        const int m = static_cast<int>(min % 60);
+        swprintf_s(out, cap, L"%d:%02d:%02d", hr, m, sec);
+    } else {
+        swprintf_s(out, cap, L"%02d:%02d", static_cast<int>(min), sec);
+    }
+}
+
+} // namespace
+
+void VRCockpitOverlay::DrawSmPanelCanvasLocked(int panelId,
+                                               const ShootManiaHudData& smHud,
+                                               bool ru, bool showPerfStats, const VRPerfMetrics& perf,
+                                               bool repositioning,
+                                               float bgOpacity, bool minimalStyle) {
+    RECT fullRc{ 0, 0, static_cast<LONG>(kWidth), static_cast<LONG>(kHeight) };
+    HBRUSH bgBr = CreateSolidBrush(minimalStyle ? RGB(1, 2, 3) : RGB(12, 18, 28));
+    FillRect(m_dibDC, &fullRc, bgBr);
+    DeleteObject(bgBr);
+
+    auto drawCardBox = [&](const RECT& r, COLORREF fill, COLORREF bdr, int rad) {
+        if (!minimalStyle) {
+            DrawBox(m_dibDC, r, fill, bdr, rad);
+        }
+    };
+    auto drawTxt = [&](HFONT font, const RECT& r, const wchar_t* txt, COLORREF col, UINT fmt) {
+        DrawStrOpt(m_dibDC, font, r, txt, col, fmt, minimalStyle);
+    };
+    auto drawReposBanner = [&]() {
+        if (!repositioning) return;
+        RECT repRc{ 18, 222, 494, 247 };
+        DrawBox(m_dibDC, repRc, RGB(18, 68, 46), RGB(56, 240, 148), 6);
+        DrawStr(m_dibDC, m_fontSmall, repRc,
+                ru ? L"Grip: перенести • Стик: размер • X: выровнять • Курок / B: готово"
+                   : L"Grip: Move • Stick: Size • X: Level • Trigger / B: Done",
+                RGB(215, 255, 235), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    };
+
+    const ULONGLONG nowMs = GetTickCount64();
+    const bool hitTakenFlash = smHud.valid && smHud.lastHitTakenMs != 0 && (nowMs >= smHud.lastHitTakenMs) && ((nowMs - smHud.lastHitTakenMs) < 350ULL);
+    const bool shotFlash     = smHud.valid && smHud.lastShotMs != 0     && (nowMs >= smHud.lastShotMs)     && ((nowMs - smHud.lastShotMs)     < 130ULL);
+
+    const wchar_t* wpnName = L"";
+    COLORREF wpnCol = RGB(100, 240, 255);
+    GetSmWeaponLabelAndColor(smHud.curWeapon, smHud.isActionWeapon, ru, wpnName, wpnCol);
+
+    COLORREF frameBdr = repositioning ? RGB(56, 240, 148) : RGB(44, 122, 182);
+    if (!repositioning) {
+        if (panelId == SM_HUD_PANEL_ARMOR_STAMINA && hitTakenFlash) {
+            frameBdr = RGB(255, 72, 72);
+        } else if (panelId == SM_HUD_PANEL_WEAPON_AMMO) {
+            frameBdr = shotFlash ? RGB(255, 245, 195) : wpnCol;
+        }
+    }
+    if (!minimalStyle) {
+        DrawBox(m_dibDC, { 1, 1, static_cast<LONG>(kWidth - 1), static_cast<LONG>(kHeight - 1) },
+                RGB(12, 18, 28), frameBdr, 28);
+    } else if (repositioning) {
+        DrawBox(m_dibDC, { 2, 2, static_cast<LONG>(kWidth - 2), static_cast<LONG>(kHeight - 2) },
+                RGB(1, 2, 3), RGB(56, 240, 148), 26);
+    }
+
+    auto drawHeader = [&](const wchar_t* title, const wchar_t* badgeText, COLORREF badgeFill, COLORREF badgeBdr, COLORREF badgeFg) {
+        if (!minimalStyle) {
+            DrawBox(m_dibDC, { 14, 12, static_cast<LONG>(kWidth - 14), 44 }, RGB(20, 32, 48), RGB(40, 68, 98), 8);
+            DrawStr(m_dibDC, m_fontTitle, { 26, 12, 336, 44 }, title, RGB(145, 224, 255),
+                    DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            DrawBox(m_dibDC, { 344, 16, static_cast<LONG>(kWidth - 20), 40 }, badgeFill, badgeBdr, 6);
+            DrawStr(m_dibDC, m_fontSmall, { 346, 16, static_cast<LONG>(kWidth - 22), 40 }, badgeText, badgeFg,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        } else {
+            drawTxt(m_fontSmall, { 22, 14, 336, 40 }, title, RGB(145, 224, 255),
+                    DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            drawTxt(m_fontSmall, { 340, 14, static_cast<LONG>(kWidth - 20), 40 }, badgeText, badgeFg,
+                    DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+        }
+    };
+
+    const int contentBot = repositioning ? 215 : 238;
+    wchar_t buf[64] = {};
+
+    if (panelId == SM_HUD_PANEL_ARMOR_STAMINA) {
+        if (smHud.hasShield) {
+            swprintf_s(buf, L"%ls", ru ? L"ЩИТ АКТИВЕН" : L"SHIELD ON");
+        } else if (smHud.valid) {
+            swprintf_s(buf, L"%d / %d", smHud.armor, (std::max)(smHud.armorMax, smHud.armor));
+        } else {
+            wcscpy_s(buf, L"--");
+        }
+        drawHeader(ru ? L"БРОНЯ И СТАМИНА" : L"ARMOR & STAMINA", buf,
+                   smHud.hasShield ? RGB(18, 62, 76) : (hitTakenFlash ? RGB(78, 22, 22) : RGB(22, 36, 54)),
+                   smHud.hasShield ? RGB(72, 232, 255) : (hitTakenFlash ? RGB(255, 86, 86) : RGB(56, 128, 182)),
+                   smHud.hasShield ? RGB(130, 250, 255) : (hitTakenFlash ? RGB(255, 165, 165) : RGB(215, 240, 255)));
+
+        // Armor blocks + Numeric readout (y=52..152)
+        drawCardBox({ 16, 52, 496, 152 }, RGB(17, 26, 40), hitTakenFlash ? RGB(225, 72, 72) : RGB(34, 54, 80), 12);
+
+        const int armorVal = smHud.valid ? smHud.armor : 0;
+        const int armorMax = smHud.valid ? (std::max)(100, smHud.armorMax) : 100;
+        const int numBlocks = std::clamp((armorMax + 99) / 100, 1, 6);
+        const int bx0 = 28;
+        const int bx1 = 336;
+        const int gap = 6;
+        const int blockW = (bx1 - bx0 - (numBlocks - 1) * gap) / numBlocks;
+        const COLORREF armorFillCol = (armorVal <= 0)
+            ? RGB(255, 82, 82)
+            : ((armorVal <= 100) ? RGB(255, 184, 64) : RGB(74, 224, 255));
+        for (int b = 0; b < numBlocks; ++b) {
+            const int x0 = bx0 + b * (blockW + gap);
+            const int x1 = x0 + blockW;
+            RECT br{ x0, 68, x1, 136 };
+            DrawBox(m_dibDC, br, RGB(12, 18, 28), RGB(44, 68, 96), 8);
+            const int lo = b * 100;
+            const float frac = smHud.valid ? std::clamp(static_cast<float>(armorVal - lo) / 100.0f, 0.0f, 1.0f) : 0.0f;
+            if (frac > 0.02f) {
+                const int fw = static_cast<int>(std::lround(frac * static_cast<float>((x1 - x0) - 6)));
+                if (fw > 2) {
+                    DrawBox(m_dibDC, { x0 + 3, 71, x0 + 3 + fw, 133 }, armorFillCol, armorFillCol, 6);
+                }
+            }
+        }
+
+        swprintf_s(buf, L"%d", smHud.valid ? armorVal : 0);
+        drawTxt(m_fontGear, { 344, 56, 486, 124 }, buf, armorFillCol, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        swprintf_s(buf, L"/ %d", smHud.valid ? smHud.armorMax : 0);
+        drawTxt(m_fontSmall, { 344, 124, 486, 146 }, buf, RGB(145, 180, 210), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+        // Stamina / Jetpack bar (y=160..contentBot)
+        drawCardBox({ 16, 160, 496, contentBot }, RGB(17, 26, 40),
+                    smHud.isUsingStamina ? RGB(255, 178, 52) : RGB(34, 54, 80), 12);
+        const float stRat = smHud.valid ? std::clamp(smHud.staminaRatio, 0.0f, 1.0f) : 0.0f;
+        const COLORREF stCol = smHud.isUsingStamina
+            ? RGB(255, 182, 56)
+            : ((stRat < 0.20f) ? RGB(255, 86, 86) : RGB(56, 226, 200));
+        drawTxt(m_fontSmall, { 28, 163, 330, 186 },
+                ru ? L"СТАМИНА / ДЖЕТПАК" : L"STAMINA / JETPACK",
+                smHud.isUsingStamina ? RGB(255, 222, 130) : RGB(155, 200, 225),
+                DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+        swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(stRat * 100.0f)));
+        drawTxt(m_fontRow, { 340, 162, 484, 186 }, buf, stCol, DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+
+        RECT barBg{ 28, 188, 484, (std::min)(contentBot - 8, 218) };
+        DrawBox(m_dibDC, barBg, RGB(12, 18, 28), RGB(40, 62, 86), 6);
+        const int fillW = static_cast<int>(std::lround(stRat * static_cast<float>(barBg.right - barBg.left - 6)));
+        if (fillW > 2) {
+            DrawBox(m_dibDC, { barBg.left + 3, barBg.top + 3, barBg.left + 3 + fillW, barBg.bottom - 3 },
+                    stCol, stCol, 4);
+        }
+    } else if (panelId == SM_HUD_PANEL_WEAPON_AMMO) {
+        const bool ready = smHud.valid && (smHud.ammoShots > 0);
+        swprintf_s(buf, L"%ls", ready ? (ru ? L"ГОТОВ" : L"READY") : (ru ? L"ЗАРЯД" : L"RELOAD"));
+        drawHeader(wpnName, buf,
+                   ready ? RGB(18, 44, 58) : RGB(48, 28, 18),
+                   ready ? wpnCol : RGB(240, 145, 58),
+                   ready ? RGB(230, 250, 255) : RGB(255, 212, 140));
+
+        // Big shot counter + segmented ammo pips (y=52..152)
+        drawCardBox({ 16, 52, 496, 152 }, RGB(17, 26, 40), shotFlash ? RGB(255, 240, 185) : RGB(34, 54, 80), 12);
+        swprintf_s(buf, L"%d", smHud.valid ? smHud.ammoShots : 0);
+        drawTxt(m_fontSpeed, { 24, 52, 136, 132 }, buf,
+                ready ? wpnCol : RGB(255, 135, 95), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+        swprintf_s(buf, L"/ %d", smHud.valid ? smHud.ammoMaxShots : 0);
+        drawTxt(m_fontTitle, { 142, 82, 198, 118 }, buf, RGB(145, 182, 210), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+        const int totalPips = smHud.valid ? std::clamp((std::max)(1, smHud.ammoMaxShots), 1, 8) : 4;
+        const int px0 = 204;
+        const int px1 = 484;
+        const int pgap = 6;
+        const int pipW = (px1 - px0 - (totalPips - 1) * pgap) / totalPips;
+        for (int i = 0; i < totalPips; ++i) {
+            const int x0 = px0 + i * (pipW + pgap);
+            const int x1 = x0 + pipW;
+            RECT pr{ x0, 68, x1, 136 };
+            DrawBox(m_dibDC, pr, RGB(12, 18, 28), RGB(46, 68, 94), 6);
+            if (smHud.valid) {
+                if (i < smHud.ammoShots) {
+                    DrawBox(m_dibDC, { x0 + 3, 71, x1 - 3, 133 }, wpnCol, wpnCol, 4);
+                } else if (i == smHud.ammoShots && smHud.ammoChargeFrac > 0.03f) {
+                    const int innerH = (133 - 71);
+                    const int fh = static_cast<int>(std::lround(std::clamp(smHud.ammoChargeFrac, 0.0f, 1.0f) * static_cast<float>(innerH)));
+                    if (fh > 2) {
+                        DrawBox(m_dibDC, { x0 + 3, 133 - fh, x1 - 3, 133 },
+                                RGB(85, 132, 165), wpnCol, 3);
+                    }
+                }
+            }
+        }
+
+        // Bottom recharge progress bar (y=160..contentBot)
+        drawCardBox({ 16, 160, 496, contentBot }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+        const float chFrac = smHud.valid
+            ? ((smHud.curAmmoMax > 0 && smHud.curAmmo >= smHud.curAmmoMax) ? 1.0f : std::clamp(smHud.ammoChargeFrac, 0.0f, 1.0f))
+            : 0.0f;
+        drawTxt(m_fontSmall, { 28, 163, 330, 186 },
+                ru ? L"ЗАРЯД СЛЕД. ВЫСТРЕЛА" : L"NEXT SHOT CHARGE",
+                RGB(155, 200, 225), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+        swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(chFrac * 100.0f)));
+        drawTxt(m_fontRow, { 340, 162, 484, 186 }, buf, wpnCol, DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+
+        RECT barBg{ 28, 188, 484, (std::min)(contentBot - 8, 218) };
+        DrawBox(m_dibDC, barBg, RGB(12, 18, 28), RGB(40, 62, 86), 6);
+        const int fillW = static_cast<int>(std::lround(chFrac * static_cast<float>(barBg.right - barBg.left - 6)));
+        if (fillW > 2) {
+            DrawBox(m_dibDC, { barBg.left + 3, barBg.top + 3, barBg.left + 3 + fillW, barBg.bottom - 3 },
+                    wpnCol, wpnCol, 4);
+        }
+    } else if (panelId == SM_HUD_PANEL_MATCH_TIMER) {
+        const wchar_t* clanTxt = (smHud.clan == 1) ? (ru ? L"СИНИЕ" : L"BLUE")
+                               : ((smHud.clan == 2) ? (ru ? L"КРАСНЫЕ" : L"RED")
+                               : (ru ? L"АРЕНА" : L"ARENA"));
+        const COLORREF clanFill = (smHud.clan == 1) ? RGB(22, 46, 82)
+                                : ((smHud.clan == 2) ? RGB(78, 24, 24) : RGB(24, 42, 62));
+        const COLORREF clanBdr  = (smHud.clan == 1) ? RGB(74, 178, 255)
+                                : ((smHud.clan == 2) ? RGB(255, 96, 96) : RGB(78, 172, 225));
+        const COLORREF clanFg   = (smHud.clan == 1) ? RGB(150, 222, 255)
+                                : ((smHud.clan == 2) ? RGB(255, 168, 168) : RGB(195, 236, 255));
+        drawHeader(ru ? L"ТАЙМЕР МАТЧА" : L"MATCH TIMER", clanTxt, clanFill, clanBdr, clanFg);
+
+        drawCardBox({ 16, 52, 496, 162 }, RGB(17, 26, 40), RGB(34, 54, 80), 12);
+        const bool hasTimer = smHud.valid && smHud.remainingMs >= 0 && (smHud.isCountdown || smHud.startTimeMs >= 0);
+        if (hasTimer) {
+            FormatSmTimerW(smHud.remainingMs, smHud.isCountdown, buf, _countof(buf));
+        } else {
+            wcscpy_s(buf, L"--:--");
+        }
+        COLORREF tCol = RGB(242, 248, 255);
+        if (hasTimer && smHud.isCountdown) {
+            if (smHud.remainingMs < 5000)       tCol = RGB(255, 92, 86);
+            else if (smHud.remainingMs < 15000) tCol = RGB(255, 198, 72);
+            else                                tCol = RGB(115, 234, 255);
+        }
+        drawTxt(m_fontChrono, { 22, 56, 490, 158 }, buf, tCol, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+        auto drawBotPill = [&](int x0, int x1, const wchar_t* txt, COLORREF fill, COLORREF bdr, COLORREF fg) {
+            RECT pr{ x0, 170, x1, contentBot };
+            DrawBox(m_dibDC, pr, fill, bdr, 8);
+            DrawStr(m_dibDC, m_fontRow, pr, txt, fg, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        };
+        drawBotPill(16, 170,
+                    smHud.isSpawned ? (ru ? L"В БОЮ" : L"ACTIVE") : (ru ? L"ОЖИДАНИЕ" : L"WAITING"),
+                    smHud.isSpawned ? RGB(16, 48, 36) : RGB(48, 36, 18),
+                    smHud.isSpawned ? RGB(52, 212, 148) : RGB(240, 172, 62),
+                    smHud.isSpawned ? RGB(130, 252, 188) : RGB(255, 222, 138));
+
+        swprintf_s(buf, ru ? L"%d ИГР." : L"%d PLR", smHud.valid ? smHud.playerCount : 0);
+        drawBotPill(180, 332, buf, RGB(20, 32, 48), RGB(54, 118, 172), RGB(195, 232, 255));
+
+        drawBotPill(342, 496,
+                    smHud.isCountdown ? (ru ? L"ОТСЧЁТ" : L"LIMIT") : (ru ? L"РАУНД" : L"ELAPSED"),
+                    RGB(20, 32, 48), RGB(54, 118, 172), RGB(180, 220, 248));
+    } else {
+        // SM_HUD_PANEL_SCORE_COMBAT
+        wchar_t badgeBuf[32] = {};
+        if (showPerfStats) {
+            swprintf_s(badgeBuf, L"%d FPS", static_cast<int>(std::lround((std::max)(perf.fps, 0.0f))));
+        } else {
+            swprintf_s(badgeBuf, ru ? L"%d ОЧК." : L"%d PTS", smHud.valid ? smHud.points : 0);
+        }
+        drawHeader(ru ? L"СЧЁТ И БОЙ" : L"SCORE & COMBAT", badgeBuf,
+                   RGB(20, 38, 56), RGB(58, 138, 198), RGB(185, 234, 255));
+
+        const bool elimFlash = smHud.valid && smHud.lastElimMs != 0 && (nowMs >= smHud.lastElimMs) && ((nowMs - smHud.lastElimMs) < 1500ULL);
+        const bool hitFlash  = smHud.valid && smHud.lastHitInflictedMs != 0 && (nowMs >= smHud.lastHitInflictedMs) && ((nowMs - smHud.lastHitInflictedMs) < 600ULL);
+
+        const int midY = (52 + contentBot) / 2;
+        auto drawMetricCell = [&](const RECT& rc, const wchar_t* lbl, const wchar_t* val, COLORREF bdr, COLORREF valCol) {
+            drawCardBox(rc, RGB(17, 26, 40), bdr, 10);
+            drawTxt(m_fontSmall, { rc.left + 12, rc.top + 6, rc.right - 12, rc.top + 28 },
+                    lbl, RGB(145, 185, 218), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            drawTxt(m_fontMed, { rc.left + 12, rc.top + 26, rc.right - 12, rc.bottom - 4 },
+                    val, valCol, DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+        };
+
+        swprintf_s(buf, L"%d (+%d)", smHud.valid ? smHud.points : 0, smHud.valid ? smHud.roundPoints : 0);
+        drawMetricCell({ 16, 52, 250, midY - 4 },
+                       ru ? L"ОЧКИ (РАУНД)" : L"POINTS (ROUND)", buf,
+                       RGB(34, 54, 80), RGB(240, 248, 255));
+
+        swprintf_s(buf, L"%d", smHud.valid ? smHud.eliminations : 0);
+        drawMetricCell({ 262, 52, 496, midY - 4 },
+                       ru ? L"УСТРАНЕНИЯ" : L"ELIMINATIONS", buf,
+                       elimFlash ? RGB(64, 240, 148) : RGB(34, 54, 80),
+                       elimFlash ? RGB(115, 255, 178) : RGB(105, 232, 165));
+
+        swprintf_s(buf, L"%d", smHud.valid ? smHud.deaths : 0);
+        drawMetricCell({ 16, midY + 4, 250, contentBot },
+                       ru ? L"ПОРАЖЕНИЯ" : L"DEATHS", buf,
+                       RGB(34, 54, 80), RGB(255, 152, 142));
+
+        swprintf_s(buf, L"%d", smHud.valid ? smHud.damageInflicted : 0);
+        drawMetricCell({ 262, midY + 4, 496, contentBot },
+                       ru ? L"УРОН НАНЕСЁН" : L"DAMAGE DEALT", buf,
+                       hitFlash ? RGB(82, 224, 255) : RGB(34, 54, 80),
+                       hitFlash ? RGB(130, 244, 255) : RGB(145, 220, 255));
+    }
+
+    drawReposBanner();
+    ApplyRoundedCardAlphaAndUploadLocked(panelId, bgOpacity, minimalStyle, false);
+}
+
+bool VRCockpitOverlay::RenderSmPanelToRTV(int panelId,
+                                          ID3D11RenderTargetView* targetRTV,
+                                          uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                          const ShootManiaHudData& smHud,
+                                          bool ru, bool showPerfStats, const VRPerfMetrics& perf,
+                                          bool repositioning,
+                                          float bgOpacity,
+                                          bool minimalStyle) {
+    if (panelId < 0 || panelId >= SM_HUD_PANEL_COUNT) return false;
+    if (!targetRTV || targetW == 0 || targetH == 0) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SlotCache& sc = m_slots[panelId];
+    if (!m_device || !m_context || !sc.tex) return false;
+
+    const ULONGLONG now = GetTickCount64();
+    const int opacityPct = std::clamp(static_cast<int>(std::lround(bgOpacity * 100.0f)), 0, 100);
+    const int targetMode = 200 + panelId;
+    int curA = 0, curB = 0, curC = 0;
+    uint32_t curFlags = (showPerfStats ? 1u : 0u);
+    if (panelId == SM_HUD_PANEL_ARMOR_STAMINA) {
+        curA = smHud.armor;
+        curB = smHud.armorMax;
+        curC = static_cast<int>(std::lround(smHud.staminaRatio * 100.0f));
+        curFlags |= (smHud.valid ? 2u : 0u) | (smHud.hasShield ? 4u : 0u) | (smHud.isUsingStamina ? 8u : 0u) | (smHud.hitTakenEventSeq << 8);
+    } else if (panelId == SM_HUD_PANEL_WEAPON_AMMO) {
+        curA = smHud.curWeapon;
+        curB = smHud.ammoShots;
+        curC = smHud.curAmmo;
+        curFlags |= (smHud.valid ? 2u : 0u) | (smHud.isActionWeapon ? 4u : 0u) | (smHud.shotEventSeq << 8);
+    } else if (panelId == SM_HUD_PANEL_MATCH_TIMER) {
+        curA = smHud.remainingMs / 100;
+        curB = smHud.clan;
+        curC = smHud.playerCount;
+        curFlags |= (smHud.valid ? 2u : 0u) | (smHud.isSpawned ? 4u : 0u) | (smHud.isCountdown ? 8u : 0u);
+    } else {
+        curA = smHud.points;
+        curB = smHud.eliminations;
+        curC = smHud.damageInflicted;
+        curFlags |= (smHud.valid ? 2u : 0u) | ((smHud.deaths & 0xFF) << 8) | ((smHud.elimEventSeq & 0xFF) << 16);
+    }
+
+    const bool discreteChanged =
+        (sc.lastMode != targetMode) ||
+        (curA != sc.lastIntA) ||
+        (curB != sc.lastIntB) ||
+        (curC != sc.lastIntC) ||
+        (curFlags != sc.lastFlags) ||
+        (repositioning != sc.lastRepos) ||
+        (ru != sc.lastRu) ||
+        (opacityPct != sc.lastOpacityPct) ||
+        (minimalStyle != sc.lastMinimal);
+
+    const ULONGLONG refreshMs =
+        (panelId == SM_HUD_PANEL_ARMOR_STAMINA || panelId == SM_HUD_PANEL_WEAPON_AMMO) ? 33ULL : 100ULL;
+    if (discreteChanged || (now - sc.lastRedrawMs) >= refreshMs) {
+        DrawSmPanelCanvasLocked(panelId, smHud, ru, showPerfStats, perf, repositioning, bgOpacity, minimalStyle);
+        sc.lastMode = targetMode;
+        sc.lastRedrawMs = now;
+        sc.lastIntA = curA;
+        sc.lastIntB = curB;
+        sc.lastIntC = curC;
+        sc.lastFlags = curFlags;
+        sc.lastRepos = repositioning;
+        sc.lastRu = ru;
+        sc.lastOpacityPct = opacityPct;
+        sc.lastMinimal = minimalStyle;
+    }
+
+    BlitToRTV(panelId, targetRTV, targetW, targetH, targetIsSrgb);
     return true;
 }

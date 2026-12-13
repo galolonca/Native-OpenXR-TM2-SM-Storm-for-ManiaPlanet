@@ -147,19 +147,118 @@ struct RaceHudData {
     int32_t  bronzeTimeMs = -1;
 };
 
+enum SmWeaponId : int {
+    SM_WPN_NONE    = 0,
+    SM_WPN_LASER   = 1,
+    SM_WPN_ROCKET  = 2,
+    SM_WPN_NUCLEUS = 3,
+    SM_WPN_ARROW   = 5,
+    SM_WPN_MISSILE = 6
+};
+
+struct ShootManiaLiveState {
+    bool active = false;
+    bool inGameMenu = false;
+    bool inFirstPerson = true;
+    bool hasCharVis = false;
+    float charAimYaw = 0.0f;
+    float charAimPitch = 0.0f;
+    float playspaceYaw = 0.0f;
+};
+
+struct ShootManiaHudData {
+    bool     valid = false;
+    bool     isCleanCombat = false;
+    bool     isSpawned = false;
+    int32_t  uiSequence = 0;
+    int32_t  scoreTableVis = 0;
+    bool     tabScoreboardHeld = false;
+    uint32_t inGameMenuFlags = 0;
+
+    int32_t  armor = 0;
+    int32_t  armorMax = 0;
+    bool     hasShield = false;
+
+    int32_t  stamina = 0;
+    int32_t  staminaMax = 10000;
+    float    staminaRatio = 1.0f;
+    int32_t  energy = 0;
+    float    energyLevel = 0.0f;
+    bool     isUsingStamina = false;
+
+    int32_t  curWeapon = 0;
+    bool     isActionWeapon = false;
+    int32_t  curAmmo = 0;
+    int32_t  curAmmoMax = 0;
+    int32_t  curAmmoUnit = 1000;
+    int32_t  ammoShots = 0;
+    int32_t  ammoMaxShots = 0;
+    float    ammoChargeFrac = 0.0f;
+
+    int32_t  arenaNowMs = 0;
+    int32_t  startTimeMs = -1;
+    int32_t  endTimeMs = -1;
+    int32_t  remainingMs = 0;
+    bool     isCountdown = false;
+    int32_t  clan = 0;
+    int32_t  playerCount = 0;
+    int32_t  points = 0;
+    int32_t  roundPoints = 0;
+    int32_t  eliminations = 0;
+    int32_t  deaths = 0;
+    int32_t  damageInflicted = 0;
+    int32_t  damageTaken = 0;
+
+    uint64_t lastShotMs = 0;
+    int32_t  lastShotWeapon = 0;
+    uint32_t shotEventSeq = 0;
+    uint64_t lastHitTakenMs = 0;
+    int32_t  lastDamageTakenDelta = 0;
+    uint32_t hitTakenEventSeq = 0;
+    uint64_t lastHitInflictedMs = 0;
+    uint32_t hitInflictedEventSeq = 0;
+    uint64_t lastElimMs = 0;
+    uint32_t elimEventSeq = 0;
+};
+
+struct TabletopCameraDelta {
+    float panX = 0.0f;
+    float panY = 0.0f;
+    float panZ = 0.0f;
+    float yawDelta = 0.0f;
+    float pitchDelta = 0.0f;
+    float scaleMul = 1.0f;
+    bool  resetPose = false;
+    bool  toggleCockpitView = false;
+    bool  hasInput = false;
+};
+
 namespace GameHooks {
     bool Install();
     void Uninstall();
     bool IsInstalled();
+    bool IsDualEyeHookReady();
+    bool IsRearMirrorHookReady();
+    bool IsRearMirrorPassActive();
     bool IsInRace();
+    bool IsInShootMania();
     bool IsInEditor();
+    bool IsSpectatorOrReplay();
+    bool IsTabletopDioramaActive();
+    void ApplyTabletopCameraDelta(const TabletopCameraDelta& delta);
+    void ResetTabletopReplayState();
     EditorKind GetEditorKind();
     bool HasActiveMenus();
     bool GetActiveEditorClassName(char* outBuf, size_t bufSize);
     bool GetPainterLiveState(PainterLiveState& outState);
     bool GetVehicleTelemetry(VehicleTelemetry& outTel);
     bool GetRaceHudData(RaceHudData& outData);
+    bool GetShootManiaLiveState(ShootManiaLiveState& outState);
+    bool GetShootManiaHudData(ShootManiaHudData& outData);
     void OnFrameEnd();
     bool GetActiveModeKey(char* outBuf, size_t bufSize);
     bool GetActiveCarProfileKey(char* outBuf, size_t bufSize, char* outLegacyFallback, size_t fallbackSize);
+    uint32_t GetCarModelVersion();
+    void GetLastSceneDepthParams(float& outNearZ, float& outFarZ, uint32_t& outZMode);
+    bool GetLastCameraWorldPos(float outPos[3]);
 }

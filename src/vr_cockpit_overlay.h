@@ -15,11 +15,22 @@
 #include "game_hooks.h"
 #include "vr_config.h"
 
+struct VRPerfMetrics {
+    float fps = 0.0f;
+    float frameMs = 0.0f;
+    float cpuMs = 0.0f;
+    float gpuMs = 0.0f;
+    float targetMs = 11.11f;
+    bool  gpuValid = false;
+    bool  dualEyeActive = false;
+    bool  reprojecting = false;
+};
+
 class VRCockpitOverlay {
 public:
     static constexpr uint32_t kWidth = 512;
     static constexpr uint32_t kHeight = 256;
-    static constexpr int kSlotCount = HUD_PANEL_COUNT + 1; // 0..HUD_PANEL_COUNT-1 = Race HUD panels, HUD_PANEL_COUNT = Editor hints
+    static constexpr int kSlotCount = HUD_PANEL_COUNT + 2; // 0..HUD_PANEL_COUNT-1 = Race HUD, +0 = Editor hints, +1 = Perf monitor
 
     static VRCockpitOverlay& Get();
 
@@ -31,7 +42,7 @@ public:
                               uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
                               const VehicleTelemetry& tel,
                               const RaceHudData& hud,
-                              bool ru, bool showPerfStats, float fps, float frameMs,
+                              bool ru, bool showPerfStats, const VRPerfMetrics& perf,
                               bool repositioning,
                               float bgOpacity = 1.0f,
                               bool minimalStyle = false);
@@ -39,6 +50,19 @@ public:
     bool RenderEditorHintsToRTV(ID3D11RenderTargetView* targetRTV,
                                 uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
                                 EditorKind kind, bool ru);
+
+    bool RenderPerfMonitorToRTV(ID3D11RenderTargetView* targetRTV,
+                                uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                const VRPerfMetrics& perf, bool ru);
+
+    bool RenderSmPanelToRTV(int panelId,
+                            ID3D11RenderTargetView* targetRTV,
+                            uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                            const ShootManiaHudData& smHud,
+                            bool ru, bool showPerfStats, const VRPerfMetrics& perf,
+                            bool repositioning,
+                            float bgOpacity = 0.88f,
+                            bool minimalStyle = false);
 
 private:
     VRCockpitOverlay() = default;
@@ -53,10 +77,16 @@ private:
     void DrawRacePanelCanvasLocked(int panelId,
                                    const VehicleTelemetry& tel,
                                    const RaceHudData& hud,
-                                   bool ru, bool showPerfStats, float fps, float frameMs,
+                                   bool ru, bool showPerfStats, const VRPerfMetrics& perf,
                                    bool repositioning,
                                    float bgOpacity, bool minimalStyle);
     void DrawEditorHintsCanvasLocked(EditorKind kind, bool ru, bool aIsMenu);
+    void DrawPerfMonitorCanvasLocked(const VRPerfMetrics& perf, bool ru);
+    void DrawSmPanelCanvasLocked(int panelId,
+                                 const ShootManiaHudData& smHud,
+                                 bool ru, bool showPerfStats, const VRPerfMetrics& perf,
+                                 bool repositioning,
+                                 float bgOpacity, bool minimalStyle);
     void BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH, bool targetIsSrgb);
 
     std::mutex m_mutex;

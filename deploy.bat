@@ -6,6 +6,7 @@ for %%G in (
     "C:\Program Files (x86)\Steam\steamapps\common\ManiaPlanet_TMLagoon"
     "C:\Program Files (x86)\Steam\steamapps\common\ManiaPlanet_TMStadium"
     "C:\Program Files (x86)\Steam\steamapps\common\ManiaPlanet_TMValley"
+    "C:\Program Files (x86)\Steam\steamapps\common\ManiaPlanet_SMStorm"
 ) do (
     if exist %%~G (
         echo Deploying native d3d11.dll to %%~G

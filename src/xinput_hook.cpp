@@ -117,10 +117,12 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     }
 
     // Right thumbstick deflection doubles as D-Pad for menu & camera navigation
-    if (in.rightStickY > 0.55f)  btns |= XINPUT_GAMEPAD_DPAD_UP;
-    if (in.rightStickY < -0.55f) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
-    if (in.rightStickX < -0.55f) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
-    if (in.rightStickX > 0.55f)  btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (!in.suppressRightStickDpad) {
+        if (in.rightStickY > 0.55f)  btns |= XINPUT_GAMEPAD_DPAD_UP;
+        if (in.rightStickY < -0.55f) btns |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (in.rightStickX < -0.55f) btns |= XINPUT_GAMEPAD_DPAD_LEFT;
+        if (in.rightStickX > 0.55f)  btns |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    }
     gp.wButtons = btns;
 
     {

@@ -31,6 +31,7 @@ struct VRControllerHandVisual {
     float shellTintR = 1.0f;
     float shellTintG = 1.0f;
     float shellTintB = 1.0f;
+    bool hideShell = false; // True in ShootMania 1st-person when original 3D character hands & weapon are shown
 };
 
 struct VRSteeringWheelVisual {
@@ -46,6 +47,11 @@ struct VRSteeringWheelVisual {
     float rpmRatio = 0.0f;      // [0..1] subtle top-rim shift glow
     bool showLedStrip = true;
     bool isTurbo = false;
+    bool showHands = false;
+    float handRimAngle[2] = { 3.14159265f, 0.0f }; // Local rotated-wheel rim angle (rad) where each hand grabbed
+    float handPitchDeg = 0.0f;
+    float handYawDeg = 0.0f;
+    float handRollDeg = 0.0f;
 };
 
 class VRControllerRenderer {
@@ -98,6 +104,8 @@ private:
     static constexpr int kWheelLedCount = 8;
 
     MeshRange m_parts[2][8]{};
+    MeshRange m_handOpen[2]{};
+    MeshRange m_handGrip[2]{};
     MeshRange m_unitCylinder{};
     MeshRange m_unitSphere{};
     MeshRange m_wheelRim{};

@@ -1,5 +1,6 @@
 #include "vr_controller_renderer.h"
 #include "vr_controller_mesh_data.h"
+#include "vr_hand_mesh_data.h"
 #include "d3d11_hook.h"
 #include "log.h"
 
@@ -734,6 +735,38 @@ bool VRControllerRenderer::BuildGeometry() {
         }
     }
 
+    // 3D Racing Glove Hands (Left + Mirrored Right, Open/Relaxed + Wheel Rim Grip poses)
+    const RGBA handCols[3] = {
+        SrgbColor(0.16f, 0.18f, 0.22f), // region 0: cuff & palm grip suede
+        SrgbColor(0.30f, 0.33f, 0.39f), // region 1: matte charcoal glove & fingers
+        SrgbColor(0.76f, 0.24f, 0.18f)  // region 2: subtle motorsport knuckle accent
+    };
+    auto appendHandMesh = [&](const BakedHandVert* srcVerts, bool mirrorX, MeshRange& outRange) {
+        const float sx = mirrorX ? -1.0f : 1.0f;
+        std::vector<uint32_t> remap(kHandVertCount);
+        for (uint32_t vi = 0; vi < kHandVertCount; ++vi) {
+            const BakedHandVert& bv = srcVerts[vi];
+            const RGBA& col = handCols[(bv.region < 3u) ? bv.region : 1u];
+            remap[vi] = mb.AddVertex(
+                { sx * bv.px, bv.py, bv.pz },
+                { sx * bv.nx, bv.ny, bv.nz },
+                col);
+        }
+        uint32_t s = mb.BeginRange();
+        for (uint32_t k = 0; k + 2 < kHandIndexCount; k += 3) {
+            mb.AddTri(remap[kHandIndices[k + 0]],
+                      remap[kHandIndices[k + 1]],
+                      remap[kHandIndices[k + 2]],
+                      mirrorX);
+        }
+        mb.EndRange(s, outRange.indexStart, outRange.indexCount);
+    };
+    for (int h = 0; h < 2; ++h) {
+        const bool mirrorX = (h == 1);
+        appendHandMesh(kHandOpenVerts, mirrorX, m_handOpen[h]);
+        appendHandMesh(kHandGripVerts, mirrorX, m_handGrip[h]);
+    }
+
     // Unit Z-aligned cylinder from z=0 to z=-1 (radius=1) for laser beams
     {
         uint32_t s = mb.BeginRange();
@@ -947,7 +980,7 @@ bool VRControllerRenderer::RenderEye(ID3D11RenderTargetView* targetRTV,
 
     for (int h = 0; h < 2; ++h) {
         const VRControllerHandVisual& hand = hands[h];
-        if (!hand.valid) continue;
+        if (!hand.valid || hand.hideShell) continue;
 
         const float sx = (h == 1) ? -1.0f : 1.0f;
         const XrPosef& bodyPose = hand.aimValid ? hand.aimPose : hand.gripPose;
@@ -1003,7 +1036,8 @@ bool VRControllerRenderer::RenderEye(ID3D11RenderTargetView* targetRTV,
         const bool homeGlow = hand.isActivePointer || hand.btnMenu;
         RGBA homeCol = colGraphite;
         if (homeGlow) {
-            if (hand.laserMode == 2)      homeCol = SrgbColor(1.00f, 0.45f, 0.20f);
+            if (hand.laserMode == 5)      homeCol = (hand.trigger > 0.35f) ? SrgbColor(1.00f, 0.45f, 0.12f) : SrgbColor(0.10f, 0.95f, 0.78f);
+            else if (hand.laserMode == 2) homeCol = SrgbColor(1.00f, 0.45f, 0.20f);
             else if (hand.laserMode == 3) homeCol = SrgbColor(1.00f, 0.86f, 0.22f);
             else if (hand.laserMode == 4) homeCol = SrgbColor(0.76f, 0.44f, 1.00f);
             else if (hand.laserMode == 1) homeCol = SrgbColor(0.24f, 0.94f, 0.58f);
@@ -1059,6 +1093,39 @@ bool VRControllerRenderer::RenderEye(ID3D11RenderTargetView* targetRTV,
                      shiftFlash ? SrgbColor(1.00f, 0.35f, 0.12f, 1.0f) : RGBA{ 1.0f, 1.0f, 1.0f, 1.0f },
                      shiftFlash);
         }
+
+        if (wheel->showHands && !wheel->repositioning) {
+            constexpr float kDeg2Rad = 0.0174532925f;
+            const float rWheel = std::clamp(wheel->radius, 0.08f, 0.35f);
+            const float pitchRad = std::clamp(wheel->handPitchDeg, -90.0f, 90.0f) * kDeg2Rad;
+            const float yawRad   = std::clamp(wheel->handYawDeg, -90.0f, 90.0f) * kDeg2Rad;
+            const float rollRad  = std::clamp(wheel->handRollDeg, -180.0f, 180.0f) * kDeg2Rad;
+            for (int h = 0; h < 2; ++h) {
+                const VRControllerHandVisual& hand = hands[h];
+                if (!hand.valid && !hand.aimValid) continue;
+                const bool grabbed = (h == 0) ? wheel->leftGrabbed : wheel->rightGrabbed;
+                const bool nearRim = (h == 0) ? wheel->leftNearRim : wheel->rightNearRim;
+                if (grabbed) {
+                    const float u = wheel->handRimAngle[h];
+                    const Vec3 localRimPos{ rWheel * std::cos(u), rWheel * std::sin(u), 0.0f };
+                    const Vec3 handWorldPos = wPos + RotateVec(wQ, localRimPos);
+                    const XrQuaternionf rimAlignQ = QuatFromAxisAngle({ 0.0f, 0.0f, 1.0f }, u - 0.5f * kPi);
+                    const XrQuaternionf handWorldQ = NormalizeQuat(MulQuat(wQ, rimAlignQ));
+                    drawMesh(m_handGrip[h], BuildModelMatrix(handWorldPos, handWorldQ), { 1.0f, 1.0f, 1.0f, 1.0f }, false);
+                } else {
+                    const XrVector3f pos = hand.valid ? hand.gripPose.position : hand.aimPose.position;
+                    const XrQuaternionf baseQ = NormalizeQuat(hand.aimValid ? hand.aimPose.orientation : hand.gripPose.orientation);
+                    const float yawSign  = (h == 0) ? -1.0f : 1.0f;
+                    const float rollSign = (h == 0) ? 1.0f : -1.0f;
+                    const XrQuaternionf yawQ   = QuatFromAxisAngle({ 0.0f, 1.0f, 0.0f }, yawSign * yawRad);
+                    const XrQuaternionf pitchQ = QuatFromAxisAngle({ 1.0f, 0.0f, 0.0f }, pitchRad);
+                    const XrQuaternionf rollQ  = QuatFromAxisAngle({ 0.0f, 0.0f, 1.0f }, rollSign * (0.5f * kPi + rollRad));
+                    const XrQuaternionf handQ  = NormalizeQuat(MulQuat(baseQ, MulQuat(yawQ, MulQuat(pitchQ, rollQ))));
+                    const RGBA tint = nearRim ? RGBA{ 0.92f, 1.15f, 1.25f, 1.0f } : RGBA{ 1.0f, 1.0f, 1.0f, 1.0f };
+                    drawMesh(m_handOpen[h], BuildModelMatrix({ pos.x, pos.y, pos.z }, handQ), tint, false);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1088,17 +1155,29 @@ bool VRControllerRenderer::RenderEye(ID3D11RenderTargetView* targetRTV,
 
         const float startOff = -0.015f;
         const bool hasHit = hand.laserHit && (hand.laserDist > 0.05f);
-        const float fallbackLen = (hand.laserMode != 0) ? 2.50f : 0.35f;
+        const float fallbackLen = (hand.laserMode == 5) ? 18.0f : ((hand.laserMode != 0) ? 2.50f : 0.35f);
         const float beamLen = hasHit ? (hand.laserDist - startOff) : fallbackLen;
         const bool clicking = (hand.trigger > 0.65f);
+        const bool smFiring = (hand.laserMode == 5) && (hand.trigger > 0.35f);
 
-        const float beamRadius = clicking ? 0.0021f : 0.0015f;
-        const float beamAlpha = hasHit ? (clicking ? 0.92f : 0.72f) : ((hand.laserMode != 0) ? 0.52f : 0.32f);
+        const float beamRadius = (hand.laserMode == 5)
+            ? (smFiring ? 0.0020f : 0.0014f)
+            : (clicking ? 0.0021f : 0.0015f);
+        const float beamAlpha = (hand.laserMode == 5)
+            ? (smFiring ? 0.92f : 0.72f)
+            : (hasHit ? (clicking ? 0.92f : 0.72f) : ((hand.laserMode != 0) ? 0.52f : 0.32f));
 
         RGBA beamCol{};
         RGBA emitCol{};
         RGBA hitCol{};
-        if (hand.laserMode == 1) {
+        if (hand.laserMode == 5) {
+            beamCol = smFiring ? SrgbColor(1.00f, 0.42f, 0.10f, beamAlpha)
+                               : SrgbColor(0.10f, 0.95f, 0.80f, beamAlpha);
+            emitCol = smFiring ? SrgbColor(1.00f, 0.55f, 0.18f, 0.95f)
+                               : SrgbColor(0.22f, 1.00f, 0.88f, 0.92f);
+            hitCol  = smFiring ? SrgbColor(1.00f, 0.65f, 0.25f, 0.95f)
+                               : SrgbColor(0.45f, 1.00f, 0.92f, 0.95f);
+        } else if (hand.laserMode == 1) {
             beamCol = clicking ? SrgbColor(0.72f, 1.00f, 0.84f, beamAlpha)
                                : SrgbColor(0.22f, 0.96f, 0.58f, beamAlpha);
             emitCol = SrgbColor(0.45f, 1.00f, 0.70f, 0.92f);

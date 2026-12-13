@@ -352,6 +352,7 @@ constexpr size_t OFF_CHARVIS_AIM_YAW           = 0x44;
 constexpr size_t OFF_CHARVIS_POS               = 0x48;
 constexpr size_t OFF_CHARVIS_EYE_HEIGHT        = 0x94;
 constexpr size_t OFF_CHARVIS_BODY_QUAT         = 0x98;  // w, x, y, z (0x1401BC9D0)
+constexpr size_t OFF_CHARVIS_FLAGS_290         = 0x290; // bits [18..25] = DiscontinuityCount (0x046D495 / 0x08DDB72)
 constexpr size_t OFF_CHARVIS_SKEL_INST         = 0x3B0;
 
 constexpr size_t OFF_CHARMGR_LIST_PTR          = 0x50;
@@ -439,6 +440,7 @@ std::atomic<bool>             g_loggedSmCamActive{ false };
 std::atomic<bool>             g_loggedSmFirstBtnInject{ false };
 std::atomic<bool>             g_loggedSmUnhideBody{ false };
 std::atomic<bool>             g_loggedSmBodyIkActive{ false };
+std::atomic<uint32_t>         g_loggedSmTeleportCount{ 0 };
 std::atomic<uintptr_t>        g_cachedSmPgPtr{ 0 };
 std::atomic<bool>             g_cachedSmPgResult{ false };
 std::atomic<ULONGLONG>        g_cachedSmPgMs{ 0 };
@@ -449,6 +451,9 @@ bool                          g_smHasCharVis = false;
 void*                         g_smLocalCharVis = nullptr;
 float                         g_smLastCharPos[3] = { 0.0f, 0.0f, 0.0f };
 float                         g_smLastCharEyeHeight = 1.62f;
+float                         g_smLastCharBodyQuat[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; // x, y, z, w
+bool                          g_smHasLastDiscontinuity = false;
+uint8_t                       g_smLastDiscontinuityCount = 0;
 float                         g_smCamOriginFromCharPos[3] = { 0.0f, 1.62f, 0.0f };
 bool                          g_smHasCamOriginOffset = false;
 float                         g_smLastEffScale = 1.0f;
@@ -1816,6 +1821,10 @@ void ResetShootManiaState() {
     g_smLocalCharVis = nullptr;
     g_smLastCharPos[0] = g_smLastCharPos[1] = g_smLastCharPos[2] = 0.0f;
     g_smLastCharEyeHeight = 1.62f;
+    g_smLastCharBodyQuat[0] = g_smLastCharBodyQuat[1] = g_smLastCharBodyQuat[2] = 0.0f;
+    g_smLastCharBodyQuat[3] = 1.0f;
+    g_smHasLastDiscontinuity = false;
+    g_smLastDiscontinuityCount = 0;
     g_smCamOriginFromCharPos[0] = 0.0f;
     g_smCamOriginFromCharPos[1] = 1.62f;
     g_smCamOriginFromCharPos[2] = 0.0f;
@@ -1859,14 +1868,18 @@ bool IsPlaygroundShootManiaCached(const void* pg) {
     return isSm;
 }
 
-bool SafeReadCharVisPosEye(const void* charVis, float outPos[3], float* outEyeH) {
+bool SafeReadCharVisPosEye(const void* charVis, float outPos[3], float* outEyeH, float outBodyQuat[4] = nullptr) {
     if (outPos) { outPos[0] = outPos[1] = outPos[2] = 0.0f; }
     if (outEyeH) *outEyeH = 1.62f;
+    if (outBodyQuat) {
+        outBodyQuat[0] = 0.0f; outBodyQuat[1] = 0.0f; outBodyQuat[2] = 0.0f; outBodyQuat[3] = 1.0f;
+    }
     if (!IsCanonAddr(charVis)) return false;
     __try {
         const char* cv = static_cast<const char*>(charVis);
         const float* p = reinterpret_cast<const float*>(cv + OFF_CHARVIS_POS);
         const float eyeH = *reinterpret_cast<const float*>(cv + OFF_CHARVIS_EYE_HEIGHT);
+        const float* pQ = outBodyQuat ? reinterpret_cast<const float*>(cv + OFF_CHARVIS_BODY_QUAT) : nullptr; // w, x, y, z
         if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
         if (outPos) {
             outPos[0] = p[0];
@@ -1876,6 +1889,17 @@ bool SafeReadCharVisPosEye(const void* charVis, float outPos[3], float* outEyeH)
         if (outEyeH) {
             *outEyeH = (std::isfinite(eyeH) && eyeH > 0.3f && eyeH < 3.0f) ? eyeH : 1.62f;
         }
+        if (outBodyQuat && pQ &&
+            std::isfinite(pQ[0]) && std::isfinite(pQ[1]) && std::isfinite(pQ[2]) && std::isfinite(pQ[3])) {
+            const float lenSq = pQ[0] * pQ[0] + pQ[1] * pQ[1] + pQ[2] * pQ[2] + pQ[3] * pQ[3];
+            if (lenSq > 1e-6f) {
+                const float inv = 1.0f / std::sqrt(lenSq);
+                outBodyQuat[0] = pQ[1] * inv;
+                outBodyQuat[1] = pQ[2] * inv;
+                outBodyQuat[2] = pQ[3] * inv;
+                outBodyQuat[3] = pQ[0] * inv;
+            }
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1883,12 +1907,17 @@ bool SafeReadCharVisPosEye(const void* charVis, float outPos[3], float* outEyeH)
 }
 
 bool SafeReadCharVisAim(void* camCtrl, void** outCharVis, float* outYaw, float* outPitch,
-                        float outPos[3], float* outEyeH) {
+                        float outPos[3], float* outEyeH,
+                        float outBodyQuat[4] = nullptr, uint8_t* outDiscontinuity = nullptr) {
     if (outCharVis) *outCharVis = nullptr;
     if (outYaw) *outYaw = 0.0f;
     if (outPitch) *outPitch = 0.0f;
     if (outPos) { outPos[0] = outPos[1] = outPos[2] = 0.0f; }
     if (outEyeH) *outEyeH = 1.62f;
+    if (outBodyQuat) {
+        outBodyQuat[0] = 0.0f; outBodyQuat[1] = 0.0f; outBodyQuat[2] = 0.0f; outBodyQuat[3] = 1.0f;
+    }
+    if (outDiscontinuity) *outDiscontinuity = 0;
     if (reinterpret_cast<uintptr_t>(camCtrl) <= 0x10000) return false;
     __try {
         void* targetInfo = *reinterpret_cast<void* const*>(
@@ -1905,6 +1934,8 @@ bool SafeReadCharVisAim(void* camCtrl, void** outCharVis, float* outYaw, float* 
         const float pitch = *reinterpret_cast<const float*>(cv + OFF_CHARVIS_AIM_PITCH);
         const float* p = reinterpret_cast<const float*>(cv + OFF_CHARVIS_POS);
         const float eyeH = *reinterpret_cast<const float*>(cv + OFF_CHARVIS_EYE_HEIGHT);
+        const float* pQ = outBodyQuat ? reinterpret_cast<const float*>(cv + OFF_CHARVIS_BODY_QUAT) : nullptr; // w, x, y, z
+        const uint32_t flags290 = outDiscontinuity ? *reinterpret_cast<const uint32_t*>(cv + OFF_CHARVIS_FLAGS_290) : 0u;
         if (!std::isfinite(yaw) || !std::isfinite(pitch)) return false;
         if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
         if (outCharVis) *outCharVis = charVis;
@@ -1917,6 +1948,20 @@ bool SafeReadCharVisAim(void* camCtrl, void** outCharVis, float* outYaw, float* 
         }
         if (outEyeH) {
             *outEyeH = (std::isfinite(eyeH) && eyeH > 0.3f && eyeH < 3.0f) ? eyeH : 1.62f;
+        }
+        if (outBodyQuat && pQ &&
+            std::isfinite(pQ[0]) && std::isfinite(pQ[1]) && std::isfinite(pQ[2]) && std::isfinite(pQ[3])) {
+            const float lenSq = pQ[0] * pQ[0] + pQ[1] * pQ[1] + pQ[2] * pQ[2] + pQ[3] * pQ[3];
+            if (lenSq > 1e-6f) {
+                const float inv = 1.0f / std::sqrt(lenSq);
+                outBodyQuat[0] = pQ[1] * inv;
+                outBodyQuat[1] = pQ[2] * inv;
+                outBodyQuat[2] = pQ[3] * inv;
+                outBodyQuat[3] = pQ[0] * inv;
+            }
+        }
+        if (outDiscontinuity) {
+            *outDiscontinuity = static_cast<uint8_t>((flags290 >> 18) & 0xFFu);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3855,15 +3900,15 @@ void ApplyVRPoseToCharVisLocked(void* charVis, const CharVisVRPose& pose, bool h
     const bool useFullBodyRig = pose.hasHmd && sm->hasRestPose && (sm->jointCount == snap.jointCount);
     float diagVrEyeY = snap.eyeHeight;
     if (useFullBodyRig) {
+        const Vec3 vrBodyUpW = Normalize(pose.bodyUpW, { 0.0f, 1.0f, 0.0f });
         const Vec3 hmdFwdW{ pose.hmdRotW.m[0][2], pose.hmdRotW.m[1][2], pose.hmdRotW.m[2][2] };
         const Vec3 hmdUpW{  pose.hmdRotW.m[0][1], pose.hmdRotW.m[1][1], pose.hmdRotW.m[2][1] };
-        const Vec3 horiz{ hmdFwdW.x, 0.0f, hmdFwdW.z };
+        const Vec3 horiz = hmdFwdW - vrBodyUpW * Dot(hmdFwdW, vrBodyUpW);
         const float hLen = std::sqrt(LenSq(horiz));
         Vec3 vrBodyFwdW = pose.bodyDirW;
         if (hLen < 0.25f) {
-            const Vec3 fbRaw = (hmdFwdW.y > 0.0f)
-                ? Vec3{ -hmdUpW.x, 0.0f, -hmdUpW.z }
-                : Vec3{  hmdUpW.x, 0.0f,  hmdUpW.z };
+            const Vec3 fbRawSrc = (Dot(hmdFwdW, vrBodyUpW) > 0.0f) ? (hmdUpW * -1.0f) : hmdUpW;
+            const Vec3 fbRaw = fbRawSrc - vrBodyUpW * Dot(fbRawSrc, vrBodyUpW);
             const Vec3 fbDir = Normalize(fbRaw, pose.bodyDirW);
             const Vec3 hDir  = (hLen > 1e-4f) ? (horiz * (1.0f / hLen)) : fbDir;
             const float blend = std::clamp((0.25f - hLen) / 0.20f, 0.0f, 1.0f);
@@ -3871,23 +3916,19 @@ void ApplyVRPoseToCharVisLocked(void* charVis, const CharVisVRPose& pose, bool h
         } else {
             vrBodyFwdW = Normalize(horiz, pose.bodyDirW);
         }
-        const Vec3 vrBodyUpW{ 0.0f, 1.0f, 0.0f };
         const Vec3 vrBodyLeftW = Normalize(Cross(vrBodyUpW, vrBodyFwdW), pose.bodyLeftW);
         const Mat3 vrBodyRotW  = Mat3FromColumns(vrBodyLeftW, vrBodyUpW, vrBodyFwdW);
 
         // Keep 1st-person torso/neck 19 cm behind VR eyes so chest armor stays out of eye view
         const float backOff = hideHead ? 0.19f : 0.11f;
-        const Vec3 vrBodyRootW{
-            pose.hmdPosW.x - vrBodyFwdW.x * backOff,
-            snap.pos.y,
-            pose.hmdPosW.z - vrBodyFwdW.z * backOff
-        };
+        const float rawVrEyeY = Dot(pose.hmdPosW - snap.pos, vrBodyUpW);
+        const Vec3 vrBodyRootW = pose.hmdPosW - vrBodyUpW * rawVrEyeY - vrBodyFwdW * backOff;
         const Vec3 vrBodyRootM = worldToModelPt(vrBodyRootW);
         const Mat3 vrBodyRotM  = worldToModelRot(vrBodyRotW);
         const Vec3 vrBodyUpM   = Normalize(MulMat3Vec(charWorldRT, vrBodyUpW), { 0.0f, 1.0f, 0.0f });
         const Vec3 vrBodyFwdM  = Normalize(MulMat3Vec(charWorldRT, vrBodyFwdW), { 0.0f, 0.0f, 1.0f });
 
-        const float vrEyeY = std::clamp(pose.hmdPosW.y - snap.pos.y, 0.70f, 2.20f);
+        const float vrEyeY = std::clamp(rawVrEyeY, 0.70f, 2.20f);
         diagVrEyeY = vrEyeY;
         const float upperDeltaY = std::clamp(vrEyeY - sm->restEyeY, -0.40f, 0.25f);
 
@@ -4017,17 +4058,15 @@ void ApplyVRPoseToCharVisLocked(void* charVis, const CharVisVRPose& pose, bool h
             }
         }
     } else {
-        // Fallback path when restPose or HMD pose is unavailable
+        // Fallback path when restPose or HMD pose is unavailable (aimYaw/aimPitch are model-local inside bodyQuat)
         const float cy = std::cos(snap.aimYaw);
         const float sy = std::sin(snap.aimYaw);
         const float cp = std::cos(snap.aimPitch);
         const float spitch = std::sin(snap.aimPitch);
-        const Vec3 origAimW = Normalize({ cp * sy, -spitch, cp * cy }, { sy, 0.0f, cy });
-        const Vec3 origAimM = Normalize(MulMat3Vec(charWorldRT, origAimW), { 0.0f, 0.0f, 1.0f });
+        const Vec3 origAimM = Normalize({ cp * sy, -spitch, cp * cy }, { sy, 0.0f, cy });
         Vec3 aimUpRef{ 0.0f, 1.0f, 0.0f };
         if (std::fabs(Dot(aimUpRef, origAimM)) > 0.96f) {
-            aimUpRef = Normalize(MulMat3Vec(charWorldRT, { cy, 0.0f, -sy }), { 1.0f, 0.0f, 0.0f });
-            aimUpRef = Normalize(Cross(origAimM, aimUpRef), { 0.0f, 1.0f, 0.0f });
+            aimUpRef = Normalize(Cross(origAimM, { cy, 0.0f, -sy }), { 0.0f, 1.0f, 0.0f });
         }
         const Vec3 aimLeftM = Normalize(Cross(aimUpRef, origAimM), { 1.0f, 0.0f, 0.0f });
         const Vec3 aimUpM   = Normalize(Cross(origAimM, aimLeftM), { 0.0f, 1.0f, 0.0f });
@@ -4605,13 +4644,21 @@ void __fastcall Hooked_CharVisPostCamVis(void* mgr, void* arg2, void* hiddenIds,
             } else {
                 RawCharVisSnap snap{};
                 if (SafeReadCharVisSnap(localCharVis, &snap)) {
+                    const Mat3 bodyR = Mat3FromQuat(snap.bodyQuat);
                     const float baseYaw = WrapAnglePi((g_smPlayspaceInited ? g_smPlayspaceYaw : snap.aimYaw) + turnPeekYaw);
                     const float cy = std::cos(baseYaw);
                     const float sy = std::sin(baseYaw);
-                    const Vec3 anchorLeft{ cy, 0.0f, -sy };
-                    const Vec3 anchorUp{ 0.0f, 1.0f, 0.0f };
-                    const Vec3 anchorDir{ sy, 0.0f, cy };
-                    const Vec3 seatPos = snap.pos + Vec3{ 0.0f, snap.eyeHeight, 0.0f } +
+                    const Mat3 localYawR{ {
+                        {  cy, 0.0f, sy },
+                        { 0.0f, 1.0f, 0.0f },
+                        { -sy, 0.0f, cy }
+                    } };
+                    const Mat3 anchorR = MulMat3(bodyR, localYawR);
+                    const Vec3 anchorLeft = Normalize({ anchorR.m[0][0], anchorR.m[1][0], anchorR.m[2][0] }, { cy, 0.0f, -sy });
+                    const Vec3 anchorUp   = Normalize({ anchorR.m[0][1], anchorR.m[1][1], anchorR.m[2][1] }, { 0.0f, 1.0f, 0.0f });
+                    const Vec3 anchorDir  = Normalize({ anchorR.m[0][2], anchorR.m[1][2], anchorR.m[2][2] }, { sy, 0.0f, cy });
+                    const Vec3 eyeOffW = MulMat3Vec(bodyR, { 0.0f, snap.eyeHeight, 0.0f });
+                    const Vec3 seatPos = snap.pos + eyeOffW +
                         (anchorLeft * (-cfgCopy.offsetX)) +
                         (anchorUp * cfgCopy.offsetY) +
                         (anchorDir * cfgCopy.offsetZ);
@@ -4713,34 +4760,115 @@ void CaptureShootManiaCharVis(void* camCtrl, bool isFirstPerson) {
         LOG("ShootMania camera active (%s)", isFirstPerson ? "FirstPerson" : "ThirdPerson");
     }
 
+    int smAimMode = SM_AIM_HAND;
+    {
+        std::lock_guard<std::mutex> cfgLock(GetVRConfigMutex());
+        smAimMode = GetVRConfig().smAimMode;
+    }
+    OpenXRManager::ShootManiaVRInput smVr{};
+    OpenXRManager::Get().GetShootManiaVRInput(smVr);
+
     void* charVis = nullptr;
     float yaw = 0.0f;
     float pitch = 0.0f;
     float pos[3] = { 0.0f, 0.0f, 0.0f };
     float eyeH = 1.62f;
-    const bool hasCv = SafeReadCharVisAim(camCtrl, &charVis, &yaw, &pitch, pos, &eyeH);
+    float bodyQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    uint8_t disc = 0;
+    const bool hasCv = SafeReadCharVisAim(camCtrl, &charVis, &yaw, &pitch, pos, &eyeH, bodyQ, &disc);
 
-    std::lock_guard<std::mutex> lock(g_smMutex);
-    g_smInFirstPerson = isFirstPerson;
-    g_smHasCharVis = hasCv;
-    g_smLastCharVisMs = GetTickCount64();
-    if (hasCv) {
-        g_smLocalCharVis = charVis;
-        g_smLastCharPos[0] = pos[0];
-        g_smLastCharPos[1] = pos[1];
-        g_smLastCharPos[2] = pos[2];
-        g_smLastCharEyeHeight = eyeH;
-        g_smLastCharAimYaw = yaw;
-        g_smLastCharAimPitch = pitch;
-        // Re-baseline pending tick deltas against fresh render-frame charVis orientation
-        g_smPendingYaw = 0.0f;
-        g_smPendingPitch = 0.0f;
-    } else {
-        g_smLocalCharVis = nullptr;
-        g_smHasCamOriginOffset = false;
-        g_smPlayspaceInited = false;
-        g_smPendingYaw = 0.0f;
-        g_smPendingPitch = 0.0f;
+    bool didRealTeleport = false;
+    uint8_t prevDiscLog = 0;
+    bool ptrChangedLog = false;
+    float quatDotLog = 1.0f;
+    float jumpDistLog = 0.0f;
+    float playspaceLog = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_smMutex);
+        const bool prevHasCv = g_smHasCharVis;
+        g_smInFirstPerson = isFirstPerson;
+        g_smHasCharVis = hasCv;
+        g_smLastCharVisMs = GetTickCount64();
+        if (hasCv) {
+            const float quatDot =
+                g_smLastCharBodyQuat[0] * bodyQ[0] +
+                g_smLastCharBodyQuat[1] * bodyQ[1] +
+                g_smLastCharBodyQuat[2] * bodyQ[2] +
+                g_smLastCharBodyQuat[3] * bodyQ[3];
+            const float dx = pos[0] - g_smLastCharPos[0];
+            const float dy = pos[1] - g_smLastCharPos[1];
+            const float dz = pos[2] - g_smLastCharPos[2];
+            const float posJumpSq = dx * dx + dy * dy + dz * dz;
+
+            const bool hadPrev     = prevHasCv && g_smHasLastDiscontinuity && (g_smLocalCharVis != nullptr);
+            const bool discChanged = hadPrev && (disc != g_smLastDiscontinuityCount);
+            const bool ptrChanged  = hadPrev && (charVis != g_smLocalCharVis);
+            const bool quatJumped  = hadPrev && (std::fabs(quatDot) < 0.96f);
+            const bool posJumped   = hadPrev && (posJumpSq > 25.0f);
+            const bool isTeleport  = !hadPrev || discChanged || ptrChanged || quatJumped || posJumped;
+
+            if (isTeleport) {
+                const float hmdOff = (smAimMode != SM_AIM_CLASSIC && smVr.allowHmdPose) ? smVr.hmdYawRad : 0.0f;
+                g_smPlayspaceYaw = WrapAnglePi(yaw - hmdOff);
+                g_smPlayspaceInited = true;
+                if (hadPrev) {
+                    didRealTeleport = true;
+                    prevDiscLog = g_smLastDiscontinuityCount;
+                    ptrChangedLog = ptrChanged;
+                    quatDotLog = quatDot;
+                    jumpDistLog = std::sqrt(posJumpSq);
+                    playspaceLog = g_smPlayspaceYaw;
+                }
+            } else if (g_smPlayspaceInited && std::fabs(quatDot) < 0.999999f) {
+                const Mat3 prevBodyR = Mat3FromQuat({
+                    g_smLastCharBodyQuat[0], g_smLastCharBodyQuat[1],
+                    g_smLastCharBodyQuat[2], g_smLastCharBodyQuat[3]
+                });
+                const Mat3 curBodyRT = Mat3Transpose(Mat3FromQuat({ bodyQ[0], bodyQ[1], bodyQ[2], bodyQ[3] }));
+                const Vec3 prevPlayFwdW = MulMat3Vec(prevBodyR, { std::sin(g_smPlayspaceYaw), 0.0f, std::cos(g_smPlayspaceYaw) });
+                const Vec3 newPlayFwdL  = MulMat3Vec(curBodyRT, prevPlayFwdW);
+                if ((newPlayFwdL.x * newPlayFwdL.x + newPlayFwdL.z * newPlayFwdL.z) > 1e-4f) {
+                    g_smPlayspaceYaw = WrapAnglePi(std::atan2(newPlayFwdL.x, newPlayFwdL.z));
+                }
+            }
+
+            g_smLocalCharVis = charVis;
+            g_smLastCharPos[0] = pos[0];
+            g_smLastCharPos[1] = pos[1];
+            g_smLastCharPos[2] = pos[2];
+            g_smLastCharEyeHeight = eyeH;
+            g_smLastCharBodyQuat[0] = bodyQ[0];
+            g_smLastCharBodyQuat[1] = bodyQ[1];
+            g_smLastCharBodyQuat[2] = bodyQ[2];
+            g_smLastCharBodyQuat[3] = bodyQ[3];
+            g_smLastDiscontinuityCount = disc;
+            g_smHasLastDiscontinuity = true;
+            g_smLastCharAimYaw = yaw;
+            g_smLastCharAimPitch = pitch;
+            // Re-baseline pending tick deltas against fresh render-frame charVis orientation
+            g_smPendingYaw = 0.0f;
+            g_smPendingPitch = 0.0f;
+        } else {
+            g_smLocalCharVis = nullptr;
+            g_smHasCamOriginOffset = false;
+            g_smPlayspaceInited = false;
+            g_smHasLastDiscontinuity = false;
+            g_smLastDiscontinuityCount = 0;
+            g_smLastCharBodyQuat[0] = g_smLastCharBodyQuat[1] = g_smLastCharBodyQuat[2] = 0.0f;
+            g_smLastCharBodyQuat[3] = 1.0f;
+            g_smPendingYaw = 0.0f;
+            g_smPendingPitch = 0.0f;
+        }
+    }
+
+    if (didRealTeleport) {
+        OpenXRManager::Get().ConsumeShootManiaTurnDelta();
+        const uint32_t logIdx = g_loggedSmTeleportCount.fetch_add(1, std::memory_order_relaxed);
+        if (logIdx < 20u) {
+            LOG("ShootMania VR teleport/discontinuity re-aligned (disc=%u->%u, ptrChg=%d, qDot=%.3f, jump=%.1fm, newYaw=%.2f, playspace=%.2f)",
+                static_cast<unsigned>(prevDiscLog), static_cast<unsigned>(disc),
+                ptrChangedLog ? 1 : 0, quatDotLog, jumpDistLog, yaw, playspaceLog);
+        }
     }
 }
 
@@ -4819,8 +4947,14 @@ void __fastcall Hooked_SmBuildPlayerInput(
     const float estCharYaw = WrapAnglePi(g_smLastCharAimYaw + g_smPendingYaw);
     const float estCharPitch = std::clamp(g_smLastCharAimPitch + g_smPendingPitch, -1.52f, 1.52f);
 
-    if (!g_smPlayspaceInited || recenterReq || (nowMs - g_smLastTickMs) > 500) {
+    if (recenterReq) {
         g_smPlayspaceYaw = estCharYaw;
+        g_smPlayspaceInited = true;
+        g_smPendingYaw = 0.0f;
+        g_smPendingPitch = 0.0f;
+    } else if (!g_smPlayspaceInited || (nowMs - g_smLastTickMs) > 500) {
+        const float hmdOff = (effAim != SM_AIM_CLASSIC && smVr.allowHmdPose) ? smVr.hmdYawRad : 0.0f;
+        g_smPlayspaceYaw = WrapAnglePi(estCharYaw - hmdOff);
         g_smPlayspaceInited = true;
         g_smPendingYaw = 0.0f;
         g_smPendingPitch = 0.0f;
@@ -4858,37 +4992,49 @@ void __fastcall Hooked_SmBuildPlayerInput(
         g_smPendingMs = nowMs;
     }
 
-    // Apply rotated HMD/Left-Hand VR stick movement ONLY when stick deflects beyond deadzone,
+    // Apply rotated HMD/Left-Hand VR stick (and HMD/Hand-relative KB movement)
     // quantized to {-1, 0, +1} (network trinary encoding safe for official servers).
-    if (outInput && smVr.active && (std::fabs(smVr.moveStickX) > 0.01f || std::fabs(smVr.moveStickY) > 0.01f)) {
+    if (outInput) {
         float basisOffsetYaw = aimOffsetYaw;
         if (moveBasis == SM_MOVE_HEAD && smVr.allowHmdPose) {
             basisOffsetYaw = smVr.hmdYawRad;
         } else if (moveBasis == SM_MOVE_LEFT_HAND && smVr.hasLeftHandPose) {
             basisOffsetYaw = smVr.leftHandYawRad;
         }
-        const float relYaw = basisOffsetYaw - aimOffsetYaw;
-        const float c = std::cos(relYaw);
-        const float s = std::sin(relYaw);
-        const float sLeft = -smVr.moveStickX;
-        const float sFwd  =  smVr.moveStickY;
-
-        const float rotLeft = c * sLeft + s * sFwd;
-        const float rotFwd  = -s * sLeft + c * sFwd;
-        const float mag = std::sqrt(rotLeft * rotLeft + rotFwd * rotFwd);
-        float qLeft = 0.0f;
-        float qFwd  = 0.0f;
-        if (mag > 0.20f) {
-            const float nx = rotLeft / mag;
-            const float ny = rotFwd / mag;
-            constexpr float kOctantThresh = 0.38268343f; // sin(22.5 deg)
-            if (nx > kOctantThresh) qLeft = 1.0f;
-            else if (nx < -kOctantThresh) qLeft = -1.0f;
-            if (ny > kOctantThresh) qFwd = 1.0f;
-            else if (ny < -kOctantThresh) qFwd = -1.0f;
+        const float relYaw = WrapAnglePi(basisOffsetYaw - aimOffsetYaw);
+        const bool vrMoveStick = smVr.active && (std::fabs(smVr.moveStickX) > 0.01f || std::fabs(smVr.moveStickY) > 0.01f);
+        float origLeft = 0.0f, origFwd = 0.0f;
+        bool hasKbMove = false;
+        if (!vrMoveStick && effAim != SM_AIM_CLASSIC && moveBasis != SM_MOVE_AIM && std::fabs(relYaw) > 0.05f) {
+            SafeReadFloat(static_cast<const char*>(outInput) + OFF_SMINPUT_MOVE_LEFT, &origLeft);
+            SafeReadFloat(static_cast<const char*>(outInput) + OFF_SMINPUT_MOVE_FWD, &origFwd);
+            if (!std::isfinite(origLeft)) origLeft = 0.0f;
+            if (!std::isfinite(origFwd))  origFwd  = 0.0f;
+            hasKbMove = (std::fabs(origLeft) > 0.01f || std::fabs(origFwd) > 0.01f);
         }
-        SafeWriteFloat(static_cast<char*>(outInput) + OFF_SMINPUT_MOVE_LEFT, qLeft);
-        SafeWriteFloat(static_cast<char*>(outInput) + OFF_SMINPUT_MOVE_FWD, qFwd);
+        if (vrMoveStick || hasKbMove) {
+            const float c = std::cos(relYaw);
+            const float s = std::sin(relYaw);
+            const float sLeft = vrMoveStick ? -smVr.moveStickX : origLeft;
+            const float sFwd  = vrMoveStick ?  smVr.moveStickY : origFwd;
+
+            const float rotLeft = c * sLeft + s * sFwd;
+            const float rotFwd  = -s * sLeft + c * sFwd;
+            const float mag = std::sqrt(rotLeft * rotLeft + rotFwd * rotFwd);
+            float qLeft = 0.0f;
+            float qFwd  = 0.0f;
+            if (mag > 0.20f) {
+                const float nx = rotLeft / mag;
+                const float ny = rotFwd / mag;
+                constexpr float kOctantThresh = 0.38268343f; // sin(22.5 deg)
+                if (nx > kOctantThresh) qLeft = 1.0f;
+                else if (nx < -kOctantThresh) qLeft = -1.0f;
+                if (ny > kOctantThresh) qFwd = 1.0f;
+                else if (ny < -kOctantThresh) qFwd = -1.0f;
+            }
+            SafeWriteFloat(static_cast<char*>(outInput) + OFF_SMINPUT_MOVE_LEFT, qLeft);
+            SafeWriteFloat(static_cast<char*>(outInput) + OFF_SMINPUT_MOVE_FWD, qFwd);
+        }
     }
 
     // Inject configurable VR ShootMania combat buttons directly into SSmPlayerInput + 0x14 (OR-ed alongside KB/Mouse)
@@ -5788,6 +5934,9 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
     float baseLat = 0.0f;
     float baseHeight = 0.0f;
     float baseFwd = 0.0f;
+    bool smAnchorPreAligned = false;
+    bool smHasBodyUp = false;
+    Vec3 smBodyUp{ 0.0f, 1.0f, 0.0f };
 
     GmIso4 cachedChassis{};
     bool cachedChassisFresh = false;
@@ -5833,6 +5982,7 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
                 void* cvPtr = nullptr;
                 float cvPos[3] = { 0.0f, 0.0f, 0.0f };
                 float cvEyeH = 1.62f;
+                float cvBodyQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
                 {
                     std::lock_guard<std::mutex> lock(g_smMutex);
                     cvPtr = g_smLocalCharVis;
@@ -5840,27 +5990,47 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
                     cvPos[1] = g_smLastCharPos[1];
                     cvPos[2] = g_smLastCharPos[2];
                     cvEyeH   = g_smLastCharEyeHeight;
+                    cvBodyQ[0] = g_smLastCharBodyQuat[0];
+                    cvBodyQ[1] = g_smLastCharBodyQuat[1];
+                    cvBodyQ[2] = g_smLastCharBodyQuat[2];
+                    cvBodyQ[3] = g_smLastCharBodyQuat[3];
                     g_smLastEffScale = effScale;
                 }
+                float livePos[3] = {};
+                float liveEyeH = 1.62f;
+                float liveBodyQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                if (cvPtr && SafeReadCharVisPosEye(cvPtr, livePos, &liveEyeH, liveBodyQ)) {
+                    cvPos[0] = livePos[0];
+                    cvPos[1] = livePos[1];
+                    cvPos[2] = livePos[2];
+                    cvEyeH   = liveEyeH;
+                    cvBodyQ[0] = liveBodyQ[0];
+                    cvBodyQ[1] = liveBodyQ[1];
+                    cvBodyQ[2] = liveBodyQ[2];
+                    cvBodyQ[3] = liveBodyQ[3];
+                }
+                const Mat3 smBodyR = Mat3FromQuat({ cvBodyQ[0], cvBodyQ[1], cvBodyQ[2], cvBodyQ[3] });
+                smBodyUp = Normalize({ smBodyR.m[0][1], smBodyR.m[1][1], smBodyR.m[2][1] }, { 0.0f, 1.0f, 0.0f });
+                smHasBodyUp = true;
                 if (smState.inFirstPerson) {
-                    float livePos[3] = {};
-                    float liveEyeH = 1.62f;
-                    if (cvPtr && SafeReadCharVisPosEye(cvPtr, livePos, &liveEyeH)) {
-                        cvPos[0] = livePos[0];
-                        cvPos[1] = livePos[1];
-                        cvPos[2] = livePos[2];
-                        cvEyeH   = liveEyeH;
-                    }
-                    baseLoc.tx = cvPos[0];
-                    baseLoc.ty = cvPos[1] + cvEyeH;
-                    baseLoc.tz = cvPos[2];
+                    const Vec3 eyeOffW = MulMat3Vec(smBodyR, { 0.0f, cvEyeH, 0.0f });
+                    baseLoc.tx = cvPos[0] + eyeOffW.x;
+                    baseLoc.ty = cvPos[1] + eyeOffW.y;
+                    baseLoc.tz = cvPos[2] + eyeOffW.z;
                 }
                 if (cfg.smAimMode != SM_AIM_CLASSIC) {
                     const float cy = std::cos(smState.playspaceYaw);
                     const float sy = std::sin(smState.playspaceYaw);
-                    baseLoc.xx = cy;   baseLoc.xy = 0.0f; baseLoc.xz = sy;
-                    baseLoc.yx = 0.0f; baseLoc.yy = 1.0f; baseLoc.yz = 0.0f;
-                    baseLoc.zx = -sy;  baseLoc.zy = 0.0f; baseLoc.zz = cy;
+                    const Mat3 localYawR{ {
+                        {  cy, 0.0f, sy },
+                        { 0.0f, 1.0f, 0.0f },
+                        { -sy, 0.0f, cy }
+                    } };
+                    const Mat3 anchorR = MulMat3(smBodyR, localYawR);
+                    baseLoc.xx = anchorR.m[0][0]; baseLoc.xy = anchorR.m[0][1]; baseLoc.xz = anchorR.m[0][2];
+                    baseLoc.yx = anchorR.m[1][0]; baseLoc.yy = anchorR.m[1][1]; baseLoc.yz = anchorR.m[1][2];
+                    baseLoc.zx = anchorR.m[2][0]; baseLoc.zy = anchorR.m[2][1]; baseLoc.zz = anchorR.m[2][2];
+                    smAnchorPreAligned = true;
                 }
             }
         }
@@ -5941,12 +6111,14 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
         }
     } else {
         if (!inRace) {
-            Vec3 worldUp{ 0.0f, 1.0f, 0.0f };
-            Vec3 flatLeft = Cross(worldUp, carDir);
-            if (LenSq(flatLeft) > 1e-4f) {
-                anchorDir  = carDir;
-                anchorLeft = Normalize(flatLeft, carLeft);
-                anchorUp   = Normalize(Cross(anchorDir, anchorLeft), carUp);
+            if (!smAnchorPreAligned) {
+                Vec3 refUp = (inSm && smHasBodyUp) ? smBodyUp : Vec3{ 0.0f, 1.0f, 0.0f };
+                Vec3 flatLeft = Cross(refUp, carDir);
+                if (LenSq(flatLeft) > 1e-4f) {
+                    anchorDir  = carDir;
+                    anchorLeft = Normalize(flatLeft, carLeft);
+                    anchorUp   = Normalize(Cross(anchorDir, anchorLeft), carUp);
+                }
             }
         } else if (cfg.horizonLock > 0.001f) {
             Vec3 flatDir{ carDir.x, 0.0f, carDir.z };
@@ -7462,8 +7634,12 @@ void OnFrameEnd() {
     }
     if (!inSmNow) {
         std::lock_guard<std::mutex> lock(g_smMutex);
-        if (g_smPlayspaceInited) {
+        if (g_smPlayspaceInited || g_smHasLastDiscontinuity) {
             g_smPlayspaceInited = false;
+            g_smHasLastDiscontinuity = false;
+            g_smLastDiscontinuityCount = 0;
+            g_smLastCharBodyQuat[0] = g_smLastCharBodyQuat[1] = g_smLastCharBodyQuat[2] = 0.0f;
+            g_smLastCharBodyQuat[3] = 1.0f;
             g_smPendingYaw = 0.0f;
             g_smPendingPitch = 0.0f;
         }

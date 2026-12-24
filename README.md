@@ -7,10 +7,12 @@
 ## English
 
 Native C++ OpenXR 6DoF VR mod for **Trackmania² & ShootMania Storm / ManiaPlanet 4** (`Canyon`, `Stadium`, `Valley`, `Lagoon`, `ShootMania Storm`, and custom titles/modes).  
-Implemented as a standalone `d3d11.dll` proxy — **no Openplanet**, no external injectors, and no game file patching required. When no VR headset is connected, the game runs normally in flat desktop mode.
+Implemented as a standalone `d3d11.dll` proxy — **no Openplanet**, no external injectors, and no game file patching required. When no VR headset is connected, the game runs in flat desktop mode with full access to the in-game `F5` settings menu, integrated **TM-Vibrant-Shaders**, **Hardware RTX (DXR 1.1)**, and **3D Voxel GI**.
 
 ### Features
 
+- **Integrated TM-Vibrant-Shaders (TMVS) — Single `d3d11.dll`:** Built-in ManiaPlanet shader suite featuring 15+ visual presets, dynamic weather with 12 embedded ambient sounds (rain, wind, thunder), custom skies (`Black Hole`, `Aurora`, `Starry Night`, `Ring`), volumetric car headlights, PCSS soft shadows, water clarity/caustics/foam, map-author TMVS looks, VR safety gates (`[EXP]`), and a unified **`Shaders (TMVS)`** tab inside the `F5` menu with live per-pass GPU timing.
+- **Hardware RTX (DXR Tier 1.1) & Non-RT 3D Voxel GI:** Unified lighting engine selector — **Standard (TMVS)**, **3D Voxel GI** (works on GPUs without RT cores), and **Hardware RTX (DXR 1.1 RayQuery)** — automatically disabling overlapping screen-space TMVS passes to avoid conflicts and boost FPS. Captures live 3D world geometry (instanced track meshes, alpha-cutout foliage/fences, skinned dynamic car proxy, 3D emissive lights) for true light-source shadows, multi-bounce GI, physically-based Beer-Lambert water handling, selectable **Reflection Quality** (`Low` / `Medium` / `High`), **Visual Style Presets** (`Classic`, `Photorealism (AgX)`, `Cinema / Neon (AgX)`), and automatic GPU/VRAM cleanup when switching modes.
 - **Simultaneous Dual-Eye & AER Stereo via OpenXR:** Native same-frame L+R rendering (**Dual-Eye**) with live runtime toggle to **Alternate Eye Rendering (AER)**, delivering higher smoothness/FPS across Virtual Desktop (VDXR), SteamVR, and Oculus/Meta OpenXR, plus optional **OpenXR Depth Submission (`SSW`/`ASW`)** (`[EXP]`).
 - **Native VR Resolution, Upscaling & Performance:** Renders at the headset's native VR resolution with live scaling, optional **AMD FSR 1.0**, **NVIDIA NIS**, **AMD CAS** sharpening, and **Hidden FOV Edge Crop** (`[EXP]`), stabilized Desktop Mirror (`Stabilized` / `Single Eye` / `Raw` / `Off` + zoom), and floating **Perf Monitor (`FPS` / `CPU` / `GPU` ms)**.
 - **ShootMania Storm 6DoF VR:** Full 1st-person VR arms & wrist weapon synchronization, right-hand / HMD aiming with tactical laser, smooth or snap turning, torso hide toggle, rebindable combat buttons, **4-Card Modular Combat HUD** (`Armor & Stamina`, `Weapon & Ammo`, `Match Timer`, `Score & Combat` anchored to **Head Visor**, **Left Wrist**, or **Weapon Hand** with Grab-to-Place), purely visual **Weapon Recoil** (server aim stays accurate), and **Weapon-Specific Combat Haptics** (fire, incoming hits, eliminations, jetpack).
@@ -23,7 +25,7 @@ Implemented as a standalone `d3d11.dll` proxy — **no Openplanet**, no external
 
 ### Installation & Uninstall
 
-1. Download `d3d11.dll` from [Releases](https://github.com/galolonca/Native-OpenXR-TM2-for-ManiaPlanet/releases).
+1. Download `d3d11.dll` from [Releases](https://github.com/galolonca/Native-OpenXR-TM2-SM-Storm-for-ManiaPlanet/releases).
 2. Copy `d3d11.dll` into your game directory next to `ManiaPlanet.exe` (for example, `Steam\steamapps\common\ManiaPlanet_TMCanyon\` or `ManiaPlanet_SMStorm\`).
 3. Start your OpenXR runtime (Virtual Desktop / SteamVR / Meta Link) and launch the game normally.
 
@@ -31,7 +33,7 @@ Implemented as a standalone `d3d11.dll` proxy — **no Openplanet**, no external
 
 ### Controls
 
-All keyboard bindings, VR controller shortcuts, and ShootMania combat actions can be customized inside the in-game **VR Settings (`F5` / `Hold A`)** menu, including a **Compact (60%/80%)** preset (`Alt + Arrows / W / S / R`) for keyboards without a Numpad.
+All keyboard bindings, VR controller shortcuts, and ShootMania combat actions can be customized inside the in-game **VR Settings (`F5` / `Hold A`)** menu, including a **Compact (60%/80%)** preset (`Alt + Arrows / W / S / R`) for keyboards without a Numpad. `F5` also opens the settings overlay in flat desktop mode so you can configure TMVS shaders, RTX/Voxel GI, skies, and presets without a headset.
 
 #### Keyboard (Default)
 
@@ -68,17 +70,19 @@ All keyboard bindings, VR controller shortcuts, and ShootMania combat actions ca
 ### Requirements & Compatibility
 
 - Tested on Steam **ManiaPlanet 4 (`x64`, `2019.11.19.1850`)** + Virtual Desktop (OpenXR).
-- Requires an active 64-bit OpenXR runtime.
+- Requires an active 64-bit OpenXR runtime for VR mode (flat desktop mode works without a headset).
+- **Hardware RTX (DXR)** requires a DirectX 12 GPU supporting **DXR Tier 1.1**. **Standard (TMVS)** and **3D Voxel GI** run on GPUs without hardware RT cores.
 
 ### Building from Source
 
-- **Requirements:** Windows x64, Visual Studio 2022 (Desktop development with C++, `ml64`, Windows SDK).
-- Run `build.bat` from the repository root; the compiled proxy is written to `bin\d3d11.dll`.
+- **Requirements:** Windows x64, Visual Studio 2022 (Desktop development with C++, `ml64`), **Windows 10/11 SDK (`fxc.exe`, `dxc.exe`, `rc.exe`)**, and PowerShell (automatically invoked via `build_tmvs.ps1`).
+- Run `build.bat` from the repository root; the compiled single-file proxy is written to `bin\d3d11.dll`.
 
 ### Authors & License
 
 - **Authors:** [galolonca](https://github.com/galolonca) & Antigravity (Google DeepMind)
 - Released under the [MIT License](LICENSE).
+- Incorporates the ManiaPlanet Direct3D 11 core of [TM Vibrant Shaders](https://github.com/cheatoskar/TM-Vibrant-Shaders) (MIT License, Copyright (c) 2026 Oskar / cheatoskar). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled components (SMAA, AMD FSR 1 / CAS, FXAA, minimp3, stb, and CC0 weather audio).
 - Uses [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2-Clause) and Khronos [OpenXR SDK headers](https://github.com/KhronosGroup/OpenXR-SDK) (Apache-2.0).
 - Embedded 3D controller geometry (`src/vr_controller_mesh_data.h`) is derived from Unity XR Interaction Toolkit Starter Assets (`UniversalController.fbx`), and embedded 3D hand geometry (`src/vr_hand_mesh_data.h`) is derived from Unity OpenXR Integration SDK (`Hand_L.fbx`), under the Unity Companion License.
 
@@ -87,10 +91,12 @@ All keyboard bindings, VR controller shortcuts, and ShootMania combat actions ca
 ## Русский
 
 Нативный C++ OpenXR 6DoF VR-мод для **Trackmania² и ShootMania Storm / ManiaPlanet 4** (`Canyon`, `Stadium`, `Valley`, `Lagoon`, `ShootMania Storm` и кастомные тайтлы/режимы).  
-Полностью нативный `d3d11.dll`-прокси: **без Openplanet**, без сторонних инъекторов и без патчинга файлов игры. Если VR-шлем не подключён, игра запускается в обычном плоском режиме.
+Полностью нативный `d3d11.dll`-прокси: **без Openplanet**, без сторонних инъекторов и без патчинга файлов игры. Если VR-шлем не подключён, игра запускается в обычном плоском режиме с доступом к меню настроек `F5`, встроенным шейдерам **TM-Vibrant-Shaders**, **Hardware RTX (DXR 1.1)** и **3D Voxel GI**.
 
 ### Основные возможности
 
+- **Встроенные шейдеры TM-Vibrant-Shaders (TMVS) — один файл `d3d11.dll`:** более 15 визуальных пресетов, динамическая погода с 12 встроенными звуками окружения (дождь, ветер, гром), кастомные скайбоксы (`Black Hole`, `Aurora`, `Starry Night`, `Ring`), объёмные фары машин, мягкие тени PCSS, прозрачность/каустика/пена воды, поддержка шейдеров авторов карт, фильтры безопасности для VR (`[EXP]`) и единая вкладка **`Шейдеры (TMVS)`** в меню `F5` с живым замером GPU по проходам.
+- **Hardware RTX (DXR Tier 1.1) и 3D Voxel GI (без RT-ядер):** единый переключатель движка освещения — **Стандарт (TMVS)**, **3D Voxel GI** (работает на видеокартах без RT-ядер) и **Hardware RTX (DXR 1.1 RayQuery)** — с автоотключением дублирующих экранных проходов TMVS для исключения конфликтов и прироста FPS. Захват реальной 3D-сцены (инстансинг трасс, альфа-вырезы листвы/сеток, анимированный 3D-кузов авто, 3D-источники света), честные тени от актуального источника света, многократный GI-отскок, физически достоверная вода (поглощение Бера–Ламберта), выбор **качества отражений** (`Low` / `Medium` / `High`), **визуальные стили** (`Классика`, `Фотореализм (AgX)`, `Кино / Неон (AgX)`) и автоматическая очистка VRAM при смене режимов.
 - **Стерео-рендер Dual-Eye и AER через OpenXR:** синхронный рендер обоих глаз в одном кадре (**Dual-Eye**) с переключением на лету в поочерёдный режим (**AER**) — заметный прирост плавности и FPS в Virtual Desktop (VDXR), SteamVR и Oculus/Meta OpenXR, а также опциональная отправка буфера глубины **OpenXR Depth (`SSW`/`ASW`)** (`[EXP]`).
 - **Нативное VR-разрешение, апскейлеры и производительность:** рендер в разрешении шлема со сменой масштаба на лету, `[EXP]` **AMD FSR 1.0**, **NVIDIA NIS**, резкость **AMD CAS** и **обрезка невидимых краёв FOV**, стабилизированное зеркало на монитор (`Стабильный` / `Один глаз` / `Сырой` / `Выкл` + зум) и плавающий **монитор FPS / CPU / GPU мс**.
 - **Полная поддержка ShootMania Storm в 6DoF VR:** синхронизация оригинальных 3D-рук и оружия с контроллерами, прицеливание правой рукой/шлемом и тактический лазер, плавный/щелчковый поворот, скрытие торса от 1-го лица, переназначение всех боевых кнопок, **модульный 4-карточный HUD боя** (`Броня/Стамина`, `Оружие/Патроны`, `Таймер`, `Счёт/Бой` с привязкой к **Визору**, **Левому запястью** или **Оружию** и перетаскиванием рукой), визуальная **отдача оружия** (без сбоя серверного прицела) и **боевая виброотдача** под каждое оружие (выстрел, урон, фраг, джетпак).
@@ -103,7 +109,7 @@ All keyboard bindings, VR controller shortcuts, and ShootMania combat actions ca
 
 ### Установка и удаление
 
-1. Скачать `d3d11.dll` из [Releases](https://github.com/galolonca/Native-OpenXR-TM2-for-ManiaPlanet/releases).
+1. Скачать `d3d11.dll` из [Releases](https://github.com/galolonca/Native-OpenXR-TM2-SM-Storm-for-ManiaPlanet/releases).
 2. Положить `d3d11.dll` в папку с `ManiaPlanet.exe` (например, `Steam\steamapps\common\ManiaPlanet_TMCanyon\` или `ManiaPlanet_SMStorm\`).
 3. Запустить VR-рантайм (Virtual Desktop / SteamVR / Meta Link) и игру обычным способом.
 
@@ -111,7 +117,7 @@ All keyboard bindings, VR controller shortcuts, and ShootMania combat actions ca
 
 ### Управление
 
-Все клавиши, кнопки VR-контроллеров и боевые действия ShootMania переназначаются прямо в меню **Настроек VR (`F5` / `Удерж. A`)**, включая пресет **Компакт (60%/80%)** (`Alt + Стрелки / W / S / R`) для клавиатур без Numpad.
+Все клавиши, кнопки VR-контроллеров и боевые действия ShootMania переназначаются прямо в меню **Настроек VR (`F5` / `Удерж. A`)**, включая пресет **Компакт (60%/80%)** (`Alt + Стрелки / W / S / R`) для клавиатур без Numpad. В обычном плоском режиме (без шлема) клавиша `F5` также открывает меню настроек для управления шейдерами TMVS, RTX/Voxel GI, скайбоксами и пресетами.
 
 #### Клавиатура (по умолчанию)
 
@@ -148,16 +154,18 @@ All keyboard bindings, VR controller shortcuts, and ShootMania combat actions ca
 ### Требования и совместимость
 
 - Протестировано на Steam-версии **ManiaPlanet 4 (`x64`, `2019.11.19.1850`)** + Virtual Desktop (OpenXR).
-- Требуется активный 64-битный OpenXR-рантайм.
+- Для VR-режима требуется активный 64-битный OpenXR-рантайм (в плоском режиме игра работает без шлема).
+- Для **Hardware RTX (DXR)** нужна видеокарта DirectX 12 с поддержкой **DXR Tier 1.1**. Режимы **Стандарт (TMVS)** и **3D Voxel GI** работают на видеокартах без аппаратных RT-ядер.
 
 ### Сборка из исходников
 
-- **Требования:** Windows x64, Visual Studio 2022 (Desktop development with C++, `ml64`, Windows SDK).
-- Запустить `build.bat` в корне репозитория; готовый прокси соберётся в `bin\d3d11.dll`.
+- **Требования:** Windows x64, Visual Studio 2022 (Desktop development with C++, `ml64`), **Windows 10/11 SDK (`fxc.exe`, `dxc.exe`, `rc.exe`)** и PowerShell (вызывается автоматически через `build_tmvs.ps1`).
+- Запустить `build.bat` в корне репозитория; готовый однофайловый прокси соберётся в `bin\d3d11.dll`.
 
 ### Авторы и лицензия
 
 - **Авторы:** [galolonca](https://github.com/galolonca) и Antigravity (Google DeepMind)
 - Распространяется под лицензией [MIT License](LICENSE).
+- Включает ядро Direct3D 11 для ManiaPlanet из проекта [TM Vibrant Shaders](https://github.com/cheatoskar/TM-Vibrant-Shaders) (MIT License, Copyright (c) 2026 Oskar / cheatoskar). См. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) для списка встроенных компонентов (SMAA, AMD FSR 1 / CAS, FXAA, minimp3, stb и CC0-аудио погоды).
 - Использует [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2-Clause) и заголовки Khronos [OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK) (Apache-2.0).
 - Встроенная 3D-геометрия контроллеров (`src/vr_controller_mesh_data.h`) основана на ассете `UniversalController.fbx` из Unity XR Interaction Toolkit Starter Assets, а встроенная 3D-геометрия рук (`src/vr_hand_mesh_data.h`) — на ассете `Hand_L.fbx` из Unity OpenXR Integration SDK (Unity Companion License).

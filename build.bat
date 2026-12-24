@@ -9,9 +9,18 @@ if %ERRORLEVEL% NEQ 0 (
 if not exist bin mkdir bin
 if not exist obj mkdir obj
 
-set CFLAGS=/LD /O2 /EHsc /std:c++17 /utf-8 /Iinclude /Isrc/minhook /D_CRT_SECURE_NO_WARNINGS
+echo ==================================================
+echo  Building TM-Vibrant-Shaders core + shaders + sounds
+echo ==================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File build_tmvs.ps1
+if %ERRORLEVEL% NEQ 0 (
+    echo TMVS core build failed!
+    exit /b 1
+)
+
+set CFLAGS=/LD /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc/minhook /D_CRT_SECURE_NO_WARNINGS
 set COMMON_SRC=src\d3d11_hook.cpp src\game_hooks.cpp src\xinput_hook.cpp src\openxr_manager.cpp src\vr_controller_renderer.cpp src\vr_cockpit_overlay.cpp src\vr_settings_ui.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c
-set LIBS=d3d11.lib dxgi.lib d3dcompiler.lib advapi32.lib user32.lib gdi32.lib winmm.lib
+set DLL_LIBS=dxgi.lib dxguid.lib d3dcompiler.lib advapi32.lib user32.lib gdi32.lib shell32.lib winmm.lib
 
 echo ==================================================
 echo  Assembling src\d3d11_thunks.asm
@@ -23,9 +32,45 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo ==================================================
-echo  Compiling bin\d3d11.dll (OpenXR D3D11 VR Proxy)
+echo  Compiling src\vr_rtx_scene.cpp
 echo ==================================================
-cl %CFLAGS% src\d3d11_proxy.cpp %COMMON_SRC% /Fo:obj\ /Fe:bin\d3d11.dll /link obj\d3d11_thunks.obj %LIBS% /DEF:src\d3d11.def
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Iobj\tmvs_gen /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_rtx_scene.cpp /Fo:obj\vr_rtx_scene.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\vr_rtx_scene.cpp!
+    exit /b 1
+)
+
+echo ==================================================
+echo  Compiling src\vr_rtx.cpp
+echo ==================================================
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Iobj\tmvs_gen /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_rtx.cpp /Fo:obj\vr_rtx.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\vr_rtx.cpp!
+    exit /b 1
+)
+
+echo ==================================================
+echo  Compiling src\vr_autotest.cpp
+echo ==================================================
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Isrc\minhook /Ithird_party\tmvs\src /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_autotest.cpp /Fo:obj\vr_autotest.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\vr_autotest.cpp!
+    exit /b 1
+)
+
+echo ==================================================
+echo  Compiling src\tmvs_bridge.cpp
+echo ==================================================
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Ithird_party\tmvs\maniaplanet\src /Ithird_party\tmvs\src /Ithird_party\tmvs\vr_stubs /Iobj\tmvs_gen /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /DTMVS_MANIAPLANET /DTMVS_MP_VERSION=\"2.2.0-vr\" src\tmvs_bridge.cpp /Fo:obj\tmvs_bridge.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\tmvs_bridge.cpp!
+    exit /b 1
+)
+
+echo ==================================================
+echo  Compiling bin\d3d11.dll (OpenXR VR + TMVS single-file)
+echo ==================================================
+cl %CFLAGS% src\d3d11_proxy.cpp %COMMON_SRC% /Fo:obj\ /Fe:bin\d3d11.dll /link obj\d3d11_thunks.obj obj\vr_rtx_scene.obj obj\vr_rtx.obj obj\vr_autotest.obj obj\tmvs_bridge.obj obj\tmvs_core.lib obj\tmvs_sounds.res %DLL_LIBS% /DEF:src\d3d11.def
 if %ERRORLEVEL% NEQ 0 (
     echo Build Failed for d3d11.dll!
     exit /b 1
@@ -34,7 +79,7 @@ if %ERRORLEVEL% NEQ 0 (
 echo ==================================================
 echo  Compiling bin\test_openxr.exe
 echo ==================================================
-cl /O2 /EHsc /std:c++17 /Iinclude /D_CRT_SECURE_NO_WARNINGS test_openxr.cpp /Fo:obj\ /Fe:bin\test_openxr.exe /link d3d11.lib advapi32.lib user32.lib
+cl /O2 /MT /EHsc /std:c++17 /Iinclude /D_CRT_SECURE_NO_WARNINGS test_openxr.cpp /Fo:obj\ /Fe:bin\test_openxr.exe /link d3d11.lib advapi32.lib user32.lib
 if %ERRORLEVEL% NEQ 0 (
     echo Build Failed for test_openxr.exe!
     exit /b 1

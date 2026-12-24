@@ -2,44 +2,97 @@
 #include "openxr_manager.h"
 #include "game_hooks.h"
 #include "xinput_hook.h"
+#include "tmvs_bridge.h"
+#include "vr_autotest.h"
 #include "vr_config.h"
 #include "vr_settings_ui.h"
 #include "log.h"
 #include "MinHook.h"
 
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <unordered_map>
 
 typedef HRESULT(WINAPI* PFN_Present)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
 typedef HRESULT(WINAPI* PFN_SetFullscreenState)(IDXGISwapChain* pSwapChain, BOOL Fullscreen, IDXGIOutput* pTarget);
 typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateInputLayout)(ID3D11Device* pDevice, const D3D11_INPUT_ELEMENT_DESC* pInputElementDescs, UINT NumElements, const void* pShaderBytecodeWithInputSignature, SIZE_T BytecodeLength, ID3D11InputLayout** ppInputLayout);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateVertexShader)(ID3D11Device* pDevice, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11VertexShader** ppVertexShader);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreatePixelShader)(ID3D11Device* pDevice, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11PixelShader** ppPixelShader);
 typedef void(STDMETHODCALLTYPE* PFN_PSSetShader)(ID3D11DeviceContext* pContext, ID3D11PixelShader* pPixelShader, ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances);
+typedef void(STDMETHODCALLTYPE* PFN_VSSetShader)(ID3D11DeviceContext* pContext, ID3D11VertexShader* pVertexShader, ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances);
+typedef void(STDMETHODCALLTYPE* PFN_IASetInputLayout)(ID3D11DeviceContext* pContext, ID3D11InputLayout* pInputLayout);
 typedef void(STDMETHODCALLTYPE* PFN_DrawIndexed)(ID3D11DeviceContext* pContext, UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation);
 typedef void(STDMETHODCALLTYPE* PFN_Draw)(ID3D11DeviceContext* pContext, UINT VertexCount, UINT StartVertexLocation);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_Map)(ID3D11DeviceContext* pContext, ID3D11Resource* pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_MAPPED_SUBRESOURCE* pMappedResource);
+typedef void(STDMETHODCALLTYPE* PFN_Unmap)(ID3D11DeviceContext* pContext, ID3D11Resource* pResource, UINT Subresource);
 typedef void(STDMETHODCALLTYPE* PFN_DrawIndexedInstanced)(ID3D11DeviceContext* pContext, UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation);
 typedef void(STDMETHODCALLTYPE* PFN_DrawInstanced)(ID3D11DeviceContext* pContext, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation);
 typedef void(STDMETHODCALLTYPE* PFN_OMSetRenderTargets)(ID3D11DeviceContext* pContext, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView);
+typedef void(STDMETHODCALLTYPE* PFN_OMSetRenderTargetsAndUAVs)(ID3D11DeviceContext* pContext, UINT NumRTVs, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView, UINT UAVStartSlot, UINT NumUAVs, ID3D11UnorderedAccessView* const* ppUnorderedAccessViews, const UINT* pUAVInitialCounts);
 typedef void(STDMETHODCALLTYPE* PFN_OMSetBlendState)(ID3D11DeviceContext* pContext, ID3D11BlendState* pBlendState, const FLOAT BlendFactor[4], UINT SampleMask);
+typedef void(STDMETHODCALLTYPE* PFN_CopySubresourceRegion)(ID3D11DeviceContext* pContext, ID3D11Resource* pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, ID3D11Resource* pSrcResource, UINT SrcSubresource, const D3D11_BOX* pSrcBox);
+typedef void(STDMETHODCALLTYPE* PFN_CopyResource)(ID3D11DeviceContext* pContext, ID3D11Resource* pDstResource, ID3D11Resource* pSrcResource);
+typedef void(STDMETHODCALLTYPE* PFN_UpdateSubresource)(ID3D11DeviceContext* pContext, ID3D11Resource* pDstResource, UINT DstSubresource, const D3D11_BOX* pDstBox, const void* pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch);
+typedef void(STDMETHODCALLTYPE* PFN_ResolveSubresource)(ID3D11DeviceContext* pContext, ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format);
 typedef void(STDMETHODCALLTYPE* PFN_ClearState)(ID3D11DeviceContext* pContext);
+typedef BOOL(STDMETHODCALLTYPE* PFN_SetMultithreadProtected)(IUnknown* pSelf, BOOL bMTProtect);
 
 static PFN_Present g_originalPresent = nullptr;
 static PFN_SetFullscreenState g_originalSetFullscreenState = nullptr;
 static PFN_ResizeBuffers g_originalResizeBuffers = nullptr;
+static PFN_CreateInputLayout g_originalCreateInputLayout = nullptr;
+static PFN_CreateVertexShader g_originalCreateVertexShader = nullptr;
 static PFN_CreatePixelShader g_originalCreatePixelShader = nullptr;
-static PFN_PSSetShader g_originalPSSetShader = nullptr;
-static PFN_DrawIndexed g_originalDrawIndexed = nullptr;
-static PFN_Draw g_originalDraw = nullptr;
-static PFN_DrawIndexedInstanced g_originalDrawIndexedInstanced = nullptr;
-static PFN_DrawInstanced g_originalDrawInstanced = nullptr;
-static PFN_OMSetRenderTargets g_originalOMSetRenderTargets = nullptr;
-static PFN_OMSetBlendState g_originalOMSetBlendState = nullptr;
-static PFN_ClearState g_originalClearState = nullptr;
+
+// Per-slot target-function-pointer trampoline tables.
+// D3D11 gives every ID3D11DeviceContext / Multithread instance its own heap vtable whose
+// entries point to shared code functions in d3d11.dll (and SetMultithreadProtected can swap
+// or mutate those entries between locked and unlocked implementations). Keying by vt[slot]
+// ensures foreign contexts (e.g. Virtual Desktop OpenXR runtime) ALWAYS resolve the real
+// MinHook trampoline instead of failing Lookup and returning E_FAIL or dropping calls.
+enum CtxHookSlot : int {
+    kSlot_PSSetShader = 0,
+    kSlot_VSSetShader,
+    kSlot_IASetInputLayout,
+    kSlot_DrawIndexed,
+    kSlot_Draw,
+    kSlot_Map,
+    kSlot_Unmap,
+    kSlot_DrawIndexedInstanced,
+    kSlot_DrawInstanced,
+    kSlot_OMSetRenderTargets,
+    kSlot_OMSetRenderTargetsAndUAVs,
+    kSlot_OMSetBlendState,
+    kSlot_CopySubresourceRegion,
+    kSlot_CopyResource,
+    kSlot_UpdateSubresource,
+    kSlot_ResolveSubresource,
+    kSlot_ClearState,
+    kSlot_SetMultithreadProtected,
+    kSlot_Count
+};
+
+static constexpr int kMaxVariantsPerSlot = 8;
+
+struct SlotHookVariant {
+    std::atomic<void*> target{ nullptr };
+    std::atomic<void*> orig{ nullptr };
+};
+
+struct SlotHookTable {
+    SlotHookVariant variants[kMaxVariantsPerSlot];
+    std::atomic<int> count{ 0 };
+};
+
+static SRWLOCK g_ctxVtableLock = SRWLOCK_INIT;
+static SlotHookTable g_slotHooks[kSlot_Count];
 
 static std::atomic<bool> g_hooksInstalled{ false };
 static std::atomic<bool> g_modInitialized{ false };
@@ -47,13 +100,22 @@ static std::atomic<bool> g_loggedPreventFullscreen{ false };
 static std::atomic<IDXGISwapChain*> g_gameSwapChain{ nullptr };
 static INIT_ONCE g_mhInitOnce = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE g_hookDevOnce = INIT_ONCE_STATIC_INIT;
-static INIT_ONCE g_hookCtxOnce = INIT_ONCE_STATIC_INIT;
 
 static ID3D11Device* g_cachedDevice = nullptr;
 static ID3D11DeviceContext* g_cachedContext = nullptr;
+static std::atomic<ID3D11Device*> g_hookedDevice{ nullptr };
+static std::atomic<ID3D11DeviceContext*> g_hookedImmediateCtx{ nullptr };
 
 static thread_local bool t_inOpenXRCall = false;
 static thread_local bool t_inPresent = false;
+static thread_local int t_inOrigD3DCall = 0;
+
+struct ScopedOrigD3DCall {
+    ScopedOrigD3DCall() { ++t_inOrigD3DCall; }
+    ~ScopedOrigD3DCall() { --t_inOrigD3DCall; }
+    ScopedOrigD3DCall(const ScopedOrigD3DCall&) = delete;
+    ScopedOrigD3DCall& operator=(const ScopedOrigD3DCall&) = delete;
+};
 
 namespace {
 
@@ -67,6 +129,7 @@ enum class TrackedPSKind : uint8_t {
 struct TrackedPSInfo {
     TrackedPSKind kind = TrackedPSKind::None;
     UINT texSlot = 0; // TMapFresnel slot for CarGlassPass1, or first D3D_SIT_TEXTURE slot for ToneMapLumi
+    bool hasSampler = false;
 };
 
 constexpr size_t kMaxThreadContexts = 4;
@@ -108,9 +171,10 @@ inline bool RdefStringEquals(const uint8_t* rdef, uint32_t rdefSize, uint32_t st
     return std::memcmp(rdef + strOff, target, tLen + 1) == 0;
 }
 
-bool ClassifyTrackedPixelShader(const void* bytecode, SIZE_T len, TrackedPSKind& outKind, UINT& outTexSlot) {
+bool ClassifyTrackedPixelShader(const void* bytecode, SIZE_T len, TrackedPSKind& outKind, UINT& outTexSlot, bool& outHasSampler) {
     outKind = TrackedPSKind::None;
     outTexSlot = 0;
+    outHasSampler = false;
     if (!bytecode || len < 36) return false;
 
     const auto* bytes = static_cast<const uint8_t*>(bytecode);
@@ -144,6 +208,7 @@ bool ClassifyTrackedPixelShader(const void* bytecode, SIZE_T len, TrackedPSKind&
 
         bool hasTranslucent = false;
         bool hasFresnel = false;
+        bool hasSampler = false;
         UINT fresnelSlot = 0;
         UINT firstTexSlot = 0xFFFFFFFFu;
 
@@ -156,7 +221,9 @@ bool ClassifyTrackedPixelShader(const void* bytecode, SIZE_T len, TrackedPSKind&
                 const uint32_t rnOff = ReadU32(rdef + ro + 0);
                 const uint32_t rtype = ReadU32(rdef + ro + 4);
                 const uint32_t bindPt = ReadU32(rdef + ro + 20);
-                if (rtype == 2u) { // D3D_SIT_TEXTURE
+                if (rtype == 3u) { // D3D_SIT_SAMPLER
+                    hasSampler = true;
+                } else if (rtype == 2u) { // D3D_SIT_TEXTURE
                     if (bindPt < 16u && (firstTexSlot == 0xFFFFFFFFu || bindPt < firstTexSlot)) {
                         firstTexSlot = bindPt;
                     }
@@ -199,6 +266,7 @@ bool ClassifyTrackedPixelShader(const void* bytecode, SIZE_T len, TrackedPSKind&
                     if (RdefStringEquals(rdef, rdefSize, vnOff, "LumiVect_Epsilon")) {
                         outKind = TrackedPSKind::ToneMapLumi;
                         outTexSlot = (firstTexSlot < 16u) ? firstTexSlot : 0u;
+                        outHasSampler = hasSampler;
                         return true;
                     }
                 }
@@ -249,6 +317,344 @@ bool HookVtableSlot(void** vtable, size_t index, void* detour, void** origOut, c
     }
     LOG("%s: Failed to hook %s (status=%d)", critical ? "ERROR" : "WARNING", name, static_cast<int>(st));
     return false;
+}
+
+inline bool IsGameDevice(ID3D11Device* dev) {
+    if (!dev) return false;
+    ID3D11Device* gameDev = g_hookedDevice.load(std::memory_order_acquire);
+    return (gameDev == nullptr || dev == gameDev);
+}
+
+inline bool IsGameImmediateContext(ID3D11DeviceContext* ctx) {
+    if (!ctx) return false;
+    ID3D11DeviceContext* gameCtx = g_hookedImmediateCtx.load(std::memory_order_acquire);
+    return (gameCtx == nullptr || ctx == gameCtx);
+}
+
+template <typename FnType>
+inline FnType LookupSlotOriginal(void* comObj, size_t vtableIndex, CtxHookSlot slot) {
+    const SlotHookTable& tbl = g_slotHooks[slot];
+    const int n = tbl.count.load(std::memory_order_acquire);
+    if (n <= 0) return nullptr;
+    if (n == 1) {
+        return reinterpret_cast<FnType>(tbl.variants[0].orig.load(std::memory_order_relaxed));
+    }
+    if (comObj) {
+        void** vt = *reinterpret_cast<void***>(comObj);
+        void* target = vt[vtableIndex];
+        for (int i = 0; i < n; ++i) {
+            if (tbl.variants[i].target.load(std::memory_order_acquire) == target) {
+                return reinterpret_cast<FnType>(tbl.variants[i].orig.load(std::memory_order_relaxed));
+            }
+        }
+    }
+    return reinterpret_cast<FnType>(tbl.variants[0].orig.load(std::memory_order_relaxed));
+}
+
+bool IsSlotTargetRegistered(CtxHookSlot slot, void* target) {
+    if (!target) return true;
+    const SlotHookTable& tbl = g_slotHooks[slot];
+    const int n = tbl.count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (tbl.variants[i].target.load(std::memory_order_acquire) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RegisterSlotHookLocked(CtxHookSlot slot, void* target, void* const (&detours)[kMaxVariantsPerSlot],
+                            const char* name, bool* addedNew = nullptr) {
+    if (addedNew) *addedNew = false;
+    if (!target) return false;
+    SlotHookTable& tbl = g_slotHooks[slot];
+    const int n = tbl.count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (tbl.variants[i].target.load(std::memory_order_relaxed) == target) {
+            return true;
+        }
+    }
+    if (n >= kMaxVariantsPerSlot) {
+        LOG("WARNING: Slot hook table full for %s (target=%p)", name, target);
+        return false;
+    }
+    void* detour = detours[n];
+    void* orig = nullptr;
+    MH_STATUS st = MH_CreateHook(target, detour, &orig);
+    if (st == MH_OK && orig != nullptr) {
+        // Publish trampoline BEFORE enabling the hook so concurrent threads entering
+        // the detour immediately observe count > 0 and a valid orig pointer.
+        tbl.variants[n].orig.store(orig, std::memory_order_release);
+        tbl.variants[n].target.store(target, std::memory_order_release);
+        tbl.count.store(n + 1, std::memory_order_release);
+
+        MH_STATUS enSt = MH_EnableHook(target);
+        if (enSt != MH_OK) {
+            LOG("WARNING: MH_EnableHook failed for %s (%p, status=%d)", name, target, static_cast<int>(enSt));
+        }
+        if (addedNew) *addedNew = true;
+        LOG("Hooked %s (%p, variant #%d)", name, target, n);
+        return true;
+    }
+    LOG("WARNING: Failed to hook %s (%p, status=%d)", name, target, static_cast<int>(st));
+    return false;
+}
+
+void EnsureContextVtableHooked(ID3D11DeviceContext* ctx);
+
+void Impl_PSSetShader(PFN_PSSetShader, ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT);
+void Impl_VSSetShader(PFN_VSSetShader, ID3D11DeviceContext*, ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT);
+void Impl_IASetInputLayout(PFN_IASetInputLayout, ID3D11DeviceContext*, ID3D11InputLayout*);
+void Impl_DrawIndexed(PFN_DrawIndexed, ID3D11DeviceContext*, UINT, UINT, INT);
+void Impl_Draw(PFN_Draw, ID3D11DeviceContext*, UINT, UINT);
+HRESULT Impl_Map(PFN_Map, ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+void Impl_Unmap(PFN_Unmap, ID3D11DeviceContext*, ID3D11Resource*, UINT);
+void Impl_DrawIndexedInstanced(PFN_DrawIndexedInstanced, ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+void Impl_DrawInstanced(PFN_DrawInstanced, ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+void Impl_OMSetRenderTargets(PFN_OMSetRenderTargets, ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+void Impl_OMSetRenderTargetsAndUAVs(PFN_OMSetRenderTargetsAndUAVs, ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*, UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*);
+void Impl_OMSetBlendState(PFN_OMSetBlendState, ID3D11DeviceContext*, ID3D11BlendState*, const FLOAT[4], UINT);
+void Impl_CopySubresourceRegion(PFN_CopySubresourceRegion, ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*);
+void Impl_CopyResource(PFN_CopyResource, ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+void Impl_UpdateSubresource(PFN_UpdateSubresource, ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+void Impl_ResolveSubresource(PFN_ResolveSubresource, ID3D11DeviceContext*, ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
+void Impl_ClearState(PFN_ClearState, ID3D11DeviceContext*);
+BOOL Impl_SetMultithreadProtected(PFN_SetMultithreadProtected, IUnknown*, BOOL);
+
+#define DEFINE_SLOT_DETOUR_TABLE(TableName, FnTemplate) \
+    static void* const TableName[kMaxVariantsPerSlot] = { \
+        reinterpret_cast<void*>(&FnTemplate<0>), \
+        reinterpret_cast<void*>(&FnTemplate<1>), \
+        reinterpret_cast<void*>(&FnTemplate<2>), \
+        reinterpret_cast<void*>(&FnTemplate<3>), \
+        reinterpret_cast<void*>(&FnTemplate<4>), \
+        reinterpret_cast<void*>(&FnTemplate<5>), \
+        reinterpret_cast<void*>(&FnTemplate<6>), \
+        reinterpret_cast<void*>(&FnTemplate<7>), \
+    }
+
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_PSSetShader_V(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps,
+                                            ID3D11ClassInstance* const* inst, UINT count) {
+    auto orig = reinterpret_cast<PFN_PSSetShader>(
+        g_slotHooks[kSlot_PSSetShader].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_PSSetShader(orig, ctx, ps, inst, count);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_VSSetShader_V(ID3D11DeviceContext* ctx, ID3D11VertexShader* vs,
+                                            ID3D11ClassInstance* const* inst, UINT count) {
+    auto orig = reinterpret_cast<PFN_VSSetShader>(
+        g_slotHooks[kSlot_VSSetShader].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_VSSetShader(orig, ctx, vs, inst, count);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_IASetInputLayout_V(ID3D11DeviceContext* ctx, ID3D11InputLayout* il) {
+    auto orig = reinterpret_cast<PFN_IASetInputLayout>(
+        g_slotHooks[kSlot_IASetInputLayout].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_IASetInputLayout(orig, ctx, il);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_DrawIndexed_V(ID3D11DeviceContext* ctx, UINT indexCount, UINT startIdx, INT baseVtx) {
+    auto orig = reinterpret_cast<PFN_DrawIndexed>(
+        g_slotHooks[kSlot_DrawIndexed].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_DrawIndexed(orig, ctx, indexCount, startIdx, baseVtx);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_Draw_V(ID3D11DeviceContext* ctx, UINT vtxCount, UINT startVtx) {
+    auto orig = reinterpret_cast<PFN_Draw>(
+        g_slotHooks[kSlot_Draw].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_Draw(orig, ctx, vtxCount, startVtx);
+}
+template <int Variant>
+HRESULT STDMETHODCALLTYPE Hooked_Map_V(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub,
+                                       D3D11_MAP mapType, UINT mapFlags, D3D11_MAPPED_SUBRESOURCE* mapped) {
+    auto orig = reinterpret_cast<PFN_Map>(
+        g_slotHooks[kSlot_Map].variants[Variant].orig.load(std::memory_order_acquire));
+    return Impl_Map(orig, ctx, res, sub, mapType, mapFlags, mapped);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_Unmap_V(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub) {
+    auto orig = reinterpret_cast<PFN_Unmap>(
+        g_slotHooks[kSlot_Unmap].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_Unmap(orig, ctx, res, sub);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_DrawIndexedInstanced_V(ID3D11DeviceContext* ctx, UINT idxPerInst, UINT instCount,
+                                                     UINT startIdx, INT baseVtx, UINT startInst) {
+    auto orig = reinterpret_cast<PFN_DrawIndexedInstanced>(
+        g_slotHooks[kSlot_DrawIndexedInstanced].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_DrawIndexedInstanced(orig, ctx, idxPerInst, instCount, startIdx, baseVtx, startInst);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_DrawInstanced_V(ID3D11DeviceContext* ctx, UINT vtxPerInst, UINT instCount,
+                                              UINT startVtx, UINT startInst) {
+    auto orig = reinterpret_cast<PFN_DrawInstanced>(
+        g_slotHooks[kSlot_DrawInstanced].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_DrawInstanced(orig, ctx, vtxPerInst, instCount, startVtx, startInst);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_OMSetRenderTargets_V(ID3D11DeviceContext* ctx, UINT numViews,
+                                                   ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    auto orig = reinterpret_cast<PFN_OMSetRenderTargets>(
+        g_slotHooks[kSlot_OMSetRenderTargets].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_OMSetRenderTargets(orig, ctx, numViews, rtvs, dsv);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_OMSetRenderTargetsAndUAVs_V(ID3D11DeviceContext* ctx, UINT numRTVs,
+                                                          ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
+                                                          UINT uavStart, UINT numUAVs,
+                                                          ID3D11UnorderedAccessView* const* uavs, const UINT* initCounts) {
+    auto orig = reinterpret_cast<PFN_OMSetRenderTargetsAndUAVs>(
+        g_slotHooks[kSlot_OMSetRenderTargetsAndUAVs].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_OMSetRenderTargetsAndUAVs(orig, ctx, numRTVs, rtvs, dsv, uavStart, numUAVs, uavs, initCounts);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_OMSetBlendState_V(ID3D11DeviceContext* ctx, ID3D11BlendState* bs,
+                                                const FLOAT blendFactor[4], UINT sampleMask) {
+    auto orig = reinterpret_cast<PFN_OMSetBlendState>(
+        g_slotHooks[kSlot_OMSetBlendState].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_OMSetBlendState(orig, ctx, bs, blendFactor, sampleMask);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_CopySubresourceRegion_V(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub,
+                                                      UINT dstX, UINT dstY, UINT dstZ, ID3D11Resource* src,
+                                                      UINT srcSub, const D3D11_BOX* srcBox) {
+    auto orig = reinterpret_cast<PFN_CopySubresourceRegion>(
+        g_slotHooks[kSlot_CopySubresourceRegion].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_CopySubresourceRegion(orig, ctx, dst, dstSub, dstX, dstY, dstZ, src, srcSub, srcBox);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_CopyResource_V(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D11Resource* src) {
+    auto orig = reinterpret_cast<PFN_CopyResource>(
+        g_slotHooks[kSlot_CopyResource].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_CopyResource(orig, ctx, dst, src);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_UpdateSubresource_V(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub,
+                                                  const D3D11_BOX* dstBox, const void* srcData,
+                                                  UINT srcRowPitch, UINT srcDepthPitch) {
+    auto orig = reinterpret_cast<PFN_UpdateSubresource>(
+        g_slotHooks[kSlot_UpdateSubresource].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_UpdateSubresource(orig, ctx, dst, dstSub, dstBox, srcData, srcRowPitch, srcDepthPitch);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_ResolveSubresource_V(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub,
+                                                   ID3D11Resource* src, UINT srcSub, DXGI_FORMAT fmt) {
+    auto orig = reinterpret_cast<PFN_ResolveSubresource>(
+        g_slotHooks[kSlot_ResolveSubresource].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_ResolveSubresource(orig, ctx, dst, dstSub, src, srcSub, fmt);
+}
+template <int Variant>
+void STDMETHODCALLTYPE Hooked_ClearState_V(ID3D11DeviceContext* ctx) {
+    auto orig = reinterpret_cast<PFN_ClearState>(
+        g_slotHooks[kSlot_ClearState].variants[Variant].orig.load(std::memory_order_acquire));
+    Impl_ClearState(orig, ctx);
+}
+template <int Variant>
+BOOL STDMETHODCALLTYPE Hooked_SetMultithreadProtected_V(IUnknown* self, BOOL bMTProtect) {
+    auto orig = reinterpret_cast<PFN_SetMultithreadProtected>(
+        g_slotHooks[kSlot_SetMultithreadProtected].variants[Variant].orig.load(std::memory_order_acquire));
+    return Impl_SetMultithreadProtected(orig, self, bMTProtect);
+}
+
+DEFINE_SLOT_DETOUR_TABLE(kDetours_PSSetShader,             Hooked_PSSetShader_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_VSSetShader,             Hooked_VSSetShader_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_IASetInputLayout,        Hooked_IASetInputLayout_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_DrawIndexed,             Hooked_DrawIndexed_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_Draw,                    Hooked_Draw_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_Map,                     Hooked_Map_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_Unmap,                   Hooked_Unmap_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_DrawIndexedInstanced,    Hooked_DrawIndexedInstanced_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_DrawInstanced,           Hooked_DrawInstanced_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_OMSetRenderTargets,      Hooked_OMSetRenderTargets_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_OMSetRenderTargetsAndUAVs, Hooked_OMSetRenderTargetsAndUAVs_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_OMSetBlendState,         Hooked_OMSetBlendState_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_CopySubresourceRegion,   Hooked_CopySubresourceRegion_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_CopyResource,            Hooked_CopyResource_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_UpdateSubresource,       Hooked_UpdateSubresource_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_ResolveSubresource,      Hooked_ResolveSubresource_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_ClearState,              Hooked_ClearState_V);
+DEFINE_SLOT_DETOUR_TABLE(kDetours_SetMultithreadProtected, Hooked_SetMultithreadProtected_V);
+
+BOOL Impl_SetMultithreadProtected(PFN_SetMultithreadProtected origFn, IUnknown* self, BOOL bMTProtect) {
+    if (!origFn) return FALSE;
+    if (t_inOrigD3DCall > 0) {
+        return origFn(self, bMTProtect);
+    }
+    BOOL prev;
+    {
+        ScopedOrigD3DCall origGuard;
+        prev = origFn(self, bMTProtect);
+    }
+    ID3D11DeviceContext* imm = g_hookedImmediateCtx.load(std::memory_order_acquire);
+    if (imm) {
+        EnsureContextVtableHooked(imm);
+    }
+    return prev;
+}
+
+void HookMultithreadObject(IUnknown* obj, const char* dbgName) {
+    if (!obj) return;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (IsSlotTargetRegistered(kSlot_SetMultithreadProtected, vt[5])) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_ctxVtableLock);
+    vt = *reinterpret_cast<void***>(obj);
+    RegisterSlotHookLocked(kSlot_SetMultithreadProtected, vt[5], kDetours_SetMultithreadProtected, dbgName);
+    ReleaseSRWLockExclusive(&g_ctxVtableLock);
+}
+
+void EnsureContextVtableHooked(ID3D11DeviceContext* ctx) {
+    if (!ctx) return;
+    struct CtxHookDesc {
+        CtxHookSlot slot;
+        size_t vtableIdx;
+        void* const (*detours)[kMaxVariantsPerSlot];
+        const char* name;
+    };
+    static const CtxHookDesc kDescs[] = {
+        { kSlot_PSSetShader,               9,   &kDetours_PSSetShader,             "Ctx::PSSetShader" },
+        { kSlot_VSSetShader,               11,  &kDetours_VSSetShader,             "Ctx::VSSetShader" },
+        { kSlot_IASetInputLayout,          17,  &kDetours_IASetInputLayout,        "Ctx::IASetInputLayout" },
+        { kSlot_DrawIndexed,               12,  &kDetours_DrawIndexed,             "Ctx::DrawIndexed" },
+        { kSlot_Draw,                      13,  &kDetours_Draw,                    "Ctx::Draw" },
+        { kSlot_Map,                       14,  &kDetours_Map,                     "Ctx::Map" },
+        { kSlot_Unmap,                     15,  &kDetours_Unmap,                   "Ctx::Unmap" },
+        { kSlot_DrawIndexedInstanced,      20,  &kDetours_DrawIndexedInstanced,    "Ctx::DrawIndexedInstanced" },
+        { kSlot_DrawInstanced,             21,  &kDetours_DrawInstanced,           "Ctx::DrawInstanced" },
+        { kSlot_OMSetRenderTargets,        33,  &kDetours_OMSetRenderTargets,      "Ctx::OMSetRenderTargets" },
+        { kSlot_OMSetRenderTargetsAndUAVs, 34,  &kDetours_OMSetRenderTargetsAndUAVs, "Ctx::OMSetRenderTargetsAndUAVs" },
+        { kSlot_OMSetBlendState,           35,  &kDetours_OMSetBlendState,         "Ctx::OMSetBlendState" },
+        { kSlot_CopySubresourceRegion,     46,  &kDetours_CopySubresourceRegion,   "Ctx::CopySubresourceRegion" },
+        { kSlot_CopyResource,              47,  &kDetours_CopyResource,            "Ctx::CopyResource" },
+        { kSlot_UpdateSubresource,         48,  &kDetours_UpdateSubresource,       "Ctx::UpdateSubresource" },
+        { kSlot_ResolveSubresource,        57,  &kDetours_ResolveSubresource,      "Ctx::ResolveSubresource" },
+        { kSlot_ClearState,                110, &kDetours_ClearState,              "Ctx::ClearState" },
+    };
+
+    void** vt = *reinterpret_cast<void***>(ctx);
+    bool allPresent = true;
+    for (const auto& d : kDescs) {
+        if (!IsSlotTargetRegistered(d.slot, vt[d.vtableIdx])) {
+            allPresent = false;
+            break;
+        }
+    }
+    if (allPresent) return;
+
+    AcquireSRWLockExclusive(&g_ctxVtableLock);
+    vt = *reinterpret_cast<void***>(ctx);
+    int addedCount = 0;
+    for (const auto& d : kDescs) {
+        bool added = false;
+        RegisterSlotHookLocked(d.slot, vt[d.vtableIdx], *d.detours, d.name, &added);
+        if (added) ++addedCount;
+    }
+    if (addedCount > 0) {
+        LOG("Registered %d new D3D11 context hook variant(s) for vtable %p", addedCount, vt);
+    }
+    ReleaseSRWLockExclusive(&g_ctxVtableLock);
 }
 
 class ScopedFlag {
@@ -435,12 +841,12 @@ float SampleDepthAtUV(float2 uv) {
 }
 #endif
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    int2 sc = int2(clamp(floor(pos.xy), float2(0.0f, 0.0f), float2(srcW - 1.0f, srcH - 1.0f)));
+    int2 sc = int2(clamp(floor(uv * float2(srcW, srcH)), float2(0.0f, 0.0f), float2(srcW - 1.0f, srcH - 1.0f)));
     float4 hdr = srcTex.Load(int3(sc, 0));
     float3 outRgb = hdr.rgb;
 #ifndef FALLBACK_MODE
     if (useDepthMask > 0.5f) {
-        float2 pixUV = pos.xy / float2(srcW, srcH);
+        float2 pixUV = uv;
         float lz = ComputeLinearZ(SampleDepthAtUV(pixUV));
         float w = smoothstep(cutoffM - 0.20f, cutoffM + 0.10f, lz);
         float outsideLumi = avgTex.Load(int3(0, 0, 0)).r;
@@ -697,8 +1103,10 @@ public:
         ID3D11ShaderResourceView* nullSrvs[3] = {};
         m_ctx->PSSetShaderResources(0, 3, nullSrvs);
 
-        if (g_originalOMSetRenderTargets) {
-            g_originalOMSetRenderTargets(m_ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, m_rtvs, m_dsv);
+        PFN_OMSetRenderTargets origOMSetRT = LookupSlotOriginal<PFN_OMSetRenderTargets>(m_ctx, 33, kSlot_OMSetRenderTargets);
+        if (origOMSetRT) {
+            ScopedOrigD3DCall origGuard;
+            origOMSetRT(m_ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, m_rtvs, m_dsv);
         } else {
             m_ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, m_rtvs, m_dsv);
         }
@@ -719,8 +1127,10 @@ public:
 
         m_ctx->VSSetShader(m_vs, nullptr, 0);
         if (m_vs) m_vs->Release();
-        if (g_originalPSSetShader) {
-            g_originalPSSetShader(m_ctx, m_ps, nullptr, 0);
+        PFN_PSSetShader origPSSet = LookupSlotOriginal<PFN_PSSetShader>(m_ctx, 9, kSlot_PSSetShader);
+        if (origPSSet) {
+            ScopedOrigD3DCall origGuard;
+            origPSSet(m_ctx, m_ps, nullptr, 0);
         } else {
             m_ctx->PSSetShader(m_ps, nullptr, 0);
         }
@@ -772,8 +1182,11 @@ private:
 
 template <typename DrawFn>
 bool ApplyCockpitExposureFilter(ID3D11DeviceContext* ctx, TrackedPSInfo psInfo, DrawFn&& drawFn) {
+    PFN_OMSetRenderTargets origOMSetRT = LookupSlotOriginal<PFN_OMSetRenderTargets>(ctx, 33, kSlot_OMSetRenderTargets);
+    PFN_PSSetShader origPSSet = LookupSlotOriginal<PFN_PSSetShader>(ctx, 9, kSlot_PSSetShader);
+    PFN_Draw origDraw = LookupSlotOriginal<PFN_Draw>(ctx, 13, kSlot_Draw);
     if (!ctx || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
-        !g_originalOMSetRenderTargets || !g_originalPSSetShader || !g_originalDraw) {
+        !origOMSetRT || !origPSSet || !origDraw) {
         return false;
     }
 
@@ -857,15 +1270,17 @@ bool ApplyCockpitExposureFilter(ID3D11DeviceContext* ctx, TrackedPSInfo psInfo, 
                 targetFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
             }
 
+            const UINT wantMaskW = psInfo.hasSampler ? (std::max)(srcDesc.Width / 4u, 160u) : srcDesc.Width;
+            const UINT wantMaskH = psInfo.hasSampler ? (std::max)(srcDesc.Height / 4u, 90u) : srcDesc.Height;
             bool maskReady = (g_expRes.maskTex != nullptr && g_expRes.maskRTV != nullptr && g_expRes.maskSRV != nullptr &&
-                              g_expRes.maskW == srcDesc.Width && g_expRes.maskH == srcDesc.Height && g_expRes.maskFmt == targetFmt);
+                              g_expRes.maskW == wantMaskW && g_expRes.maskH == wantMaskH && g_expRes.maskFmt == targetFmt);
             if (!maskReady) {
                 ReleaseMaskTargetOnlyLocked();
-                maskReady = CreateRT2D(dev, srcDesc.Width, srcDesc.Height, targetFmt,
+                maskReady = CreateRT2D(dev, wantMaskW, wantMaskH, targetFmt,
                                        &g_expRes.maskTex, &g_expRes.maskRTV, &g_expRes.maskSRV);
                 if (maskReady) {
-                    g_expRes.maskW = srcDesc.Width;
-                    g_expRes.maskH = srcDesc.Height;
+                    g_expRes.maskW = wantMaskW;
+                    g_expRes.maskH = wantMaskH;
                     g_expRes.maskFmt = targetFmt;
                 } else {
                     ReleaseMaskTargetOnlyLocked();
@@ -919,39 +1334,39 @@ bool ApplyCockpitExposureFilter(ID3D11DeviceContext* ctx, TrackedPSInfo psInfo, 
 
                         // Pass 1: 16x16 outside-the-cockpit geometric-mean tile reduction
                         ctx->PSSetShaderResources(0, 3, null3);
-                        g_originalOMSetRenderTargets(ctx, 1, &g_expRes.tileRTV, nullptr);
+                        { ScopedOrigD3DCall origGuard; origOMSetRT(ctx, 1, &g_expRes.tileRTV, nullptr); }
                         setVp(16u, 16u);
-                        g_originalPSSetShader(ctx, isMs ? g_expRes.psTileMS : g_expRes.psTile, nullptr, 0);
+                        { ScopedOrigD3DCall origGuard; origPSSet(ctx, isMs ? g_expRes.psTileMS : g_expRes.psTile, nullptr, 0); }
                         ID3D11ShaderResourceView* srvs1[2] = { origSrcSRV, depthSRV };
                         ctx->PSSetShaderResources(0, 2, srvs1);
-                        g_originalDraw(ctx, 3, 0);
+                        { ScopedOrigD3DCall origGuard; origDraw(ctx, 3, 0); }
 
                         // Pass 2: 1x1 global geometric-mean luminance
                         ctx->PSSetShaderResources(0, 3, null3);
-                        g_originalOMSetRenderTargets(ctx, 1, &g_expRes.avgRTV, nullptr);
+                        { ScopedOrigD3DCall origGuard; origOMSetRT(ctx, 1, &g_expRes.avgRTV, nullptr); }
                         setVp(1u, 1u);
-                        g_originalPSSetShader(ctx, g_expRes.psAvg, nullptr, 0);
+                        { ScopedOrigD3DCall origGuard; origPSSet(ctx, g_expRes.psAvg, nullptr, 0); }
                         ctx->PSSetShaderResources(0, 1, &g_expRes.tileSRV);
-                        g_originalDraw(ctx, 3, 0);
+                        { ScopedOrigD3DCall origGuard; origDraw(ctx, 3, 0); }
 
-                        // Pass 3: full-res depth-masked HDR pre-filter + exposure bias
+                        // Pass 3: quarter-res (or full-res fallback) depth-masked HDR pre-filter + exposure bias
                         ctx->PSSetShaderResources(0, 3, null3);
-                        g_originalOMSetRenderTargets(ctx, 1, &g_expRes.maskRTV, nullptr);
-                        setVp(srcDesc.Width, srcDesc.Height);
-                        g_originalPSSetShader(ctx, isMs ? g_expRes.psApplyMS : g_expRes.psApply, nullptr, 0);
+                        { ScopedOrigD3DCall origGuard; origOMSetRT(ctx, 1, &g_expRes.maskRTV, nullptr); }
+                        setVp(wantMaskW, wantMaskH);
+                        { ScopedOrigD3DCall origGuard; origPSSet(ctx, isMs ? g_expRes.psApplyMS : g_expRes.psApply, nullptr, 0); }
                         ID3D11ShaderResourceView* srvs3[3] = { origSrcSRV, depthSRV, g_expRes.avgSRV };
                         ctx->PSSetShaderResources(0, 3, srvs3);
-                        g_originalDraw(ctx, 3, 0);
+                        { ScopedOrigD3DCall origGuard; origDraw(ctx, 3, 0); }
                         ctx->PSSetShaderResources(0, 3, null3);
                     } else {
                         // Fallback single-pass dark-floor + exposure bias
                         ID3D11ShaderResourceView* null3[3] = {};
                         ctx->PSSetShaderResources(0, 3, null3);
-                        g_originalOMSetRenderTargets(ctx, 1, &g_expRes.maskRTV, nullptr);
-                        setVp(srcDesc.Width, srcDesc.Height);
-                        g_originalPSSetShader(ctx, g_expRes.psFallback, nullptr, 0);
+                        { ScopedOrigD3DCall origGuard; origOMSetRT(ctx, 1, &g_expRes.maskRTV, nullptr); }
+                        setVp(wantMaskW, wantMaskH);
+                        { ScopedOrigD3DCall origGuard; origPSSet(ctx, g_expRes.psFallback, nullptr, 0); }
                         ctx->PSSetShaderResources(0, 1, &origSrcSRV);
-                        g_originalDraw(ctx, 3, 0);
+                        { ScopedOrigD3DCall origGuard; origDraw(ctx, 3, 0); }
                         ctx->PSSetShaderResources(0, 3, null3);
                     }
 
@@ -960,8 +1375,8 @@ bool ApplyCockpitExposureFilter(ID3D11DeviceContext* ctx, TrackedPSInfo psInfo, 
                     prepared = true;
 
                     if (!g_loggedCockpitExpActive.exchange(true, std::memory_order_relaxed)) {
-                        LOG("Depth-masked cockpit auto-exposure active (src=%ux%u, depth=%ux%u msaa=%u, zMode=%u, hasDepthSRV=%d)",
-                            srcDesc.Width, srcDesc.Height, depthW, depthH, depthSamples, zMode, hasDepthSRV ? 1 : 0);
+                        LOG("Depth-masked cockpit auto-exposure active (src=%ux%u, mask=%ux%u, depth=%ux%u msaa=%u, zMode=%u, hasDepthSRV=%d, hasSampler=%d)",
+                            srcDesc.Width, srcDesc.Height, wantMaskW, wantMaskH, depthW, depthH, depthSamples, zMode, hasDepthSRV ? 1 : 0, psInfo.hasSampler ? 1 : 0);
                     }
                 }
             }
@@ -989,60 +1404,88 @@ bool ApplyCockpitExposureFilter(ID3D11DeviceContext* ctx, TrackedPSInfo psInfo, 
 }
 
 template <typename DrawFn>
-void ExecuteWithShaderFilters(ID3D11DeviceContext* ctx, DrawFn&& drawFn) {
-    if (!ctx || D3D11Hook::IsInOpenXRCall() || !GameHooks::IsInRace()) {
-        drawFn();
-        return;
+bool ExecuteWithShaderFilters(ID3D11DeviceContext* ctx, DrawFn&& drawFn) {
+    if (!ctx || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside() || !GameHooks::IsInRace()) {
+        return false;
     }
 
     const TrackedPSInfo info = GetContextPixelShaderInfo(ctx);
     if (info.kind == TrackedPSKind::None) {
-        drawFn();
-        return;
+        return false;
     }
 
     if (!OpenXRManager::Get().IsInitialized()) {
-        drawFn();
-        return;
+        return false;
     }
 
     const int preset = GetActivePresetAtomic().load(std::memory_order_relaxed);
     if (info.kind == TrackedPSKind::CarGlassPass1 || info.kind == TrackedPSKind::CarGlassPass2) {
         if (!GetDisableCarGlassReflectionsAtomic().load(std::memory_order_relaxed) || preset < 0 || preset > 3) {
-            drawFn();
-            return;
+            return false;
         }
         if (!g_loggedGlassHidden.exchange(true, std::memory_order_relaxed)) {
             LOG("Disabled car window glass rendering in Cockpit/Hood VR mode (preset=%d, skipped CarGlass Pass1 & Pass2)", preset);
         }
-        return;
+        return true;
     }
 
     if (info.kind == TrackedPSKind::ToneMapLumi) {
         if (IsCockpitCameraPreset(preset) && OpenXRManager::Get().IsStereoOverrideActive() &&
             !GameHooks::IsRearMirrorPassActive()) {
             if (ApplyCockpitExposureFilter(ctx, info, drawFn)) {
-                return;
+                return true;
             }
         }
         drawFn();
-        return;
+        return true;
     }
 
-    drawFn();
+    return false;
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_CreateInputLayout(ID3D11Device* dev,
+                                                   const D3D11_INPUT_ELEMENT_DESC* pInputElementDescs,
+                                                   UINT NumElements,
+                                                   const void* pShaderBytecodeWithInputSignature,
+                                                   SIZE_T BytecodeLength,
+                                                   ID3D11InputLayout** ppInputLayout) {
+    HRESULT hr = g_originalCreateInputLayout(dev, pInputElementDescs, NumElements,
+                                             pShaderBytecodeWithInputSignature, BytecodeLength, ppInputLayout);
+    if (SUCCEEDED(hr) && ppInputLayout && *ppInputLayout && IsGameDevice(dev) &&
+        !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside()) {
+        TMVSBridge::OnCreateInputLayout(*ppInputLayout, pInputElementDescs, NumElements);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_CreateVertexShader(ID3D11Device* dev,
+                                                    const void* pShaderBytecode,
+                                                    SIZE_T BytecodeLength,
+                                                    ID3D11ClassLinkage* pClassLinkage,
+                                                    ID3D11VertexShader** ppVertexShader) {
+    HRESULT hr = g_originalCreateVertexShader(dev, pShaderBytecode, BytecodeLength, pClassLinkage, ppVertexShader);
+    if (SUCCEEDED(hr) && ppVertexShader && *ppVertexShader && IsGameDevice(dev) &&
+        !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside()) {
+        TMVSBridge::OnCreateVertexShader(*ppVertexShader, pShaderBytecode, BytecodeLength);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_CreatePixelShader(ID3D11Device* dev, const void* pShaderBytecode, SIZE_T BytecodeLength,
                                                   ID3D11ClassLinkage* pClassLinkage, ID3D11PixelShader** ppPixelShader) {
     HRESULT hr = g_originalCreatePixelShader(dev, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
-    if (SUCCEEDED(hr) && ppPixelShader && *ppPixelShader && !D3D11Hook::IsInOpenXRCall()) {
+    if (SUCCEEDED(hr) && ppPixelShader && *ppPixelShader && IsGameDevice(dev) &&
+        !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside()) {
+        TMVSBridge::OnCreatePixelShader(*ppPixelShader, pShaderBytecode, BytecodeLength);
+
         TrackedPSKind kind = TrackedPSKind::None;
         UINT texSlot = 0;
-        const bool tracked = ClassifyTrackedPixelShader(pShaderBytecode, BytecodeLength, kind, texSlot);
+        bool hasSampler = false;
+        const bool tracked = ClassifyTrackedPixelShader(pShaderBytecode, BytecodeLength, kind, texSlot, hasSampler);
 
         AcquireSRWLockExclusive(&g_trackedPSLock);
         if (tracked && kind != TrackedPSKind::None) {
-            g_trackedPSMap[*ppPixelShader] = { kind, texSlot };
+            g_trackedPSMap[*ppPixelShader] = { kind, texSlot, hasSampler };
             ReleaseSRWLockExclusive(&g_trackedPSLock);
             g_hasTrackedShaders.store(true, std::memory_order_release);
 
@@ -1070,10 +1513,23 @@ HRESULT STDMETHODCALLTYPE Hooked_CreatePixelShader(ID3D11Device* dev, const void
     return hr;
 }
 
-void STDMETHODCALLTYPE Hooked_PSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelShader* pPixelShader,
-                                         ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
-    g_originalPSSetShader(ctx, pPixelShader, ppClassInstances, NumClassInstances);
-    if (!ctx) return;
+void Impl_PSSetShader(PFN_PSSetShader orig, ID3D11DeviceContext* ctx, ID3D11PixelShader* pPixelShader,
+                      ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pPixelShader, ppClassInstances, NumClassInstances);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, pPixelShader, ppClassInstances, NumClassInstances);
+    }
+    if (!ctx || !IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) return;
+
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnPSSetShader(ctx, pPixelShader);
+    }
+
     if (!pPixelShader || !g_hasTrackedShaders.load(std::memory_order_acquire)) {
         SetContextPixelShaderInfo(ctx, {});
         return;
@@ -1089,44 +1545,385 @@ void STDMETHODCALLTYPE Hooked_PSSetShader(ID3D11DeviceContext* ctx, ID3D11PixelS
     SetContextPixelShaderInfo(ctx, found);
 }
 
-void STDMETHODCALLTYPE Hooked_ClearState(ID3D11DeviceContext* ctx) {
-    g_originalClearState(ctx);
-    SetContextPixelShaderInfo(ctx, {});
+void Impl_VSSetShader(PFN_VSSetShader orig, ID3D11DeviceContext* ctx, ID3D11VertexShader* pVertexShader,
+                      ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pVertexShader, ppClassInstances, NumClassInstances);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, pVertexShader, ppClassInstances, NumClassInstances);
+    }
+    if (!ctx || !IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) return;
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnVSSetShader(ctx, pVertexShader);
+    }
 }
 
-void STDMETHODCALLTYPE Hooked_DrawIndexed(ID3D11DeviceContext* ctx, UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
-    ExecuteWithShaderFilters(ctx, [&]() {
-        g_originalDrawIndexed(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
-    });
+void Impl_IASetInputLayout(PFN_IASetInputLayout orig, ID3D11DeviceContext* ctx, ID3D11InputLayout* pInputLayout) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pInputLayout);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, pInputLayout);
+    }
+    if (!ctx || !IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) return;
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnIASetInputLayout(ctx, pInputLayout);
+    }
 }
 
-void STDMETHODCALLTYPE Hooked_Draw(ID3D11DeviceContext* ctx, UINT VertexCount, UINT StartVertexLocation) {
-    ExecuteWithShaderFilters(ctx, [&]() {
-        g_originalDraw(ctx, VertexCount, StartVertexLocation);
-    });
+void Impl_ClearState(PFN_ClearState orig, ID3D11DeviceContext* ctx) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx);
+    }
+    if (IsGameImmediateContext(ctx)) {
+        SetContextPixelShaderInfo(ctx, {});
+        if (!D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() && !GameHooks::IsRearMirrorPassActive()) {
+            TMVSBridge::OnClearState(ctx);
+        }
+    }
 }
 
-void STDMETHODCALLTYPE Hooked_DrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT IndexCountPerInstance, UINT InstanceCount,
-                                                     UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation) {
-    ExecuteWithShaderFilters(ctx, [&]() {
-        g_originalDrawIndexedInstanced(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
-    });
+HRESULT Impl_Map(PFN_Map orig, ID3D11DeviceContext* ctx, ID3D11Resource* pResource, UINT Subresource,
+                 D3D11_MAP MapType, UINT MapFlags, D3D11_MAPPED_SUBRESOURCE* pMappedResource) {
+    if (!orig) return E_FAIL;
+    if (t_inOrigD3DCall > 0) {
+        return orig(ctx, pResource, Subresource, MapType, MapFlags, pMappedResource);
+    }
+    HRESULT hr;
+    {
+        ScopedOrigD3DCall origGuard;
+        hr = orig(ctx, pResource, Subresource, MapType, MapFlags, pMappedResource);
+    }
+    if (SUCCEEDED(hr) && IsGameImmediateContext(ctx) && !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnMap(ctx, pResource, Subresource, MapType, pMappedResource);
+    }
+    return hr;
 }
 
-void STDMETHODCALLTYPE Hooked_DrawInstanced(ID3D11DeviceContext* ctx, UINT VertexCountPerInstance, UINT InstanceCount,
-                                            UINT StartVertexLocation, UINT StartInstanceLocation) {
-    ExecuteWithShaderFilters(ctx, [&]() {
-        g_originalDrawInstanced(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-    });
+void Impl_Unmap(PFN_Unmap orig, ID3D11DeviceContext* ctx, ID3D11Resource* pResource, UINT Subresource) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pResource, Subresource);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !TMVSBridge::IsInside()) {
+        TMVSBridge::OnUnmap(ctx, pResource, Subresource);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pResource, Subresource);
 }
 
-void STDMETHODCALLTYPE Hooked_OMSetRenderTargets(ID3D11DeviceContext* ctx, UINT NumViews,
-                                                ID3D11RenderTargetView* const* ppRenderTargetViews,
-                                                ID3D11DepthStencilView* pDepthStencilView) {
-    g_originalOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+void Impl_CopySubresourceRegion(PFN_CopySubresourceRegion orig, ID3D11DeviceContext* ctx,
+                                ID3D11Resource* pDstResource, UINT DstSubresource,
+                                UINT DstX, UINT DstY, UINT DstZ,
+                                ID3D11Resource* pSrcResource, UINT SrcSubresource,
+                                const D3D11_BOX* pSrcBox) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::FlushPendingWater(ctx, pSrcResource);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
+}
 
-    if (!ctx || t_inOpenXRCall || t_inPresent ||
-        !pDepthStencilView || NumViews == 0 || !ppRenderTargetViews || !ppRenderTargetViews[0] ||
+void Impl_CopyResource(PFN_CopyResource orig, ID3D11DeviceContext* ctx,
+                       ID3D11Resource* pDstResource, ID3D11Resource* pSrcResource) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pDstResource, pSrcResource);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::FlushPendingWater(ctx, pSrcResource);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pDstResource, pSrcResource);
+}
+
+void Impl_UpdateSubresource(PFN_UpdateSubresource orig, ID3D11DeviceContext* ctx, ID3D11Resource* pDstResource, UINT DstSubresource,
+                            const D3D11_BOX* pDstBox, const void* pSrcData,
+                            UINT SrcRowPitch, UINT SrcDepthPitch) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnUpdateSubresource(ctx, pDstResource, DstSubresource, pDstBox, pSrcData);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+}
+
+void Impl_ResolveSubresource(PFN_ResolveSubresource orig, ID3D11DeviceContext* ctx,
+                             ID3D11Resource* pDstResource, UINT DstSubresource,
+                             ID3D11Resource* pSrcResource, UINT SrcSubresource,
+                             DXGI_FORMAT Format) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !D3D11Hook::IsInOpenXRCall() && !TMVSBridge::IsInside() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::FlushPendingWater(ctx, pSrcResource);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+}
+
+struct DrawIndexedArgs {
+    ID3D11DeviceContext* ctx;
+    PFN_DrawIndexed fn;
+    UINT a, b;
+    INT c;
+};
+struct DrawArgs {
+    ID3D11DeviceContext* ctx;
+    PFN_Draw fn;
+    UINT a, b;
+};
+struct DrawIndexedInstArgs {
+    ID3D11DeviceContext* ctx;
+    PFN_DrawIndexedInstanced fn;
+    UINT a, b, c;
+    INT d;
+    UINT e;
+};
+struct DrawInstArgs {
+    ID3D11DeviceContext* ctx;
+    PFN_DrawInstanced fn;
+    UINT a, b, c, d;
+};
+
+void RedrawIndexedThunk(void* p) {
+    auto* x = static_cast<DrawIndexedArgs*>(p);
+    ScopedOrigD3DCall origGuard;
+    x->fn(x->ctx, x->a, x->b, x->c);
+}
+void RedrawThunk(void* p) {
+    auto* x = static_cast<DrawArgs*>(p);
+    ScopedOrigD3DCall origGuard;
+    x->fn(x->ctx, x->a, x->b);
+}
+void RedrawIndexedInstThunk(void* p) {
+    auto* x = static_cast<DrawIndexedInstArgs*>(p);
+    ScopedOrigD3DCall origGuard;
+    x->fn(x->ctx, x->a, x->b, x->c, x->d, x->e);
+}
+void RedrawInstThunk(void* p) {
+    auto* x = static_cast<DrawInstArgs*>(p);
+    ScopedOrigD3DCall origGuard;
+    x->fn(x->ctx, x->a, x->b, x->c, x->d);
+}
+
+void Impl_DrawIndexed(PFN_DrawIndexed orig, ID3D11DeviceContext* ctx, UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+        return;
+    }
+    if (!IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+        return;
+    }
+    if (ExecuteWithShaderFilters(ctx, [&]() {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+        })) {
+        return;
+    }
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        if (TMVSBridge::PreDraw(ctx)) {
+            TMVSBridge::PostDraw(ctx, true, nullptr, nullptr);
+            return;
+        }
+        TMVSBridge::OnDrawIndexed(ctx, IndexCount, 1u, StartIndexLocation, BaseVertexLocation, 0u);
+        {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+        }
+        DrawIndexedArgs args{ ctx, orig, IndexCount, StartIndexLocation, BaseVertexLocation };
+        TMVSBridge::PostDraw(ctx, false, RedrawIndexedThunk, &args);
+        return;
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, IndexCount, StartIndexLocation, BaseVertexLocation);
+}
+
+void Impl_Draw(PFN_Draw orig, ID3D11DeviceContext* ctx, UINT VertexCount, UINT StartVertexLocation) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, VertexCount, StartVertexLocation);
+        return;
+    }
+    if (!IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, VertexCount, StartVertexLocation);
+        return;
+    }
+    if (ExecuteWithShaderFilters(ctx, [&]() {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, VertexCount, StartVertexLocation);
+        })) {
+        return;
+    }
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        if (TMVSBridge::PreDraw(ctx)) {
+            TMVSBridge::PostDraw(ctx, true, nullptr, nullptr);
+            return;
+        }
+        {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, VertexCount, StartVertexLocation);
+        }
+        DrawArgs args{ ctx, orig, VertexCount, StartVertexLocation };
+        TMVSBridge::PostDraw(ctx, false, RedrawThunk, &args);
+        return;
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, VertexCount, StartVertexLocation);
+}
+
+void Impl_DrawIndexedInstanced(PFN_DrawIndexedInstanced orig, ID3D11DeviceContext* ctx, UINT IndexCountPerInstance, UINT InstanceCount,
+                               UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+        return;
+    }
+    if (!IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+        return;
+    }
+    if (ExecuteWithShaderFilters(ctx, [&]() {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+        })) {
+        return;
+    }
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        if (TMVSBridge::PreDraw(ctx)) {
+            TMVSBridge::PostDraw(ctx, true, nullptr, nullptr);
+            return;
+        }
+        TMVSBridge::OnDrawIndexed(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+        {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+        }
+        DrawIndexedInstArgs args{ ctx, orig, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation };
+        TMVSBridge::PostDraw(ctx, false, RedrawIndexedInstThunk, &args);
+        return;
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+}
+
+void Impl_DrawInstanced(PFN_DrawInstanced orig, ID3D11DeviceContext* ctx, UINT VertexCountPerInstance, UINT InstanceCount,
+                        UINT StartVertexLocation, UINT StartInstanceLocation) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+        return;
+    }
+    if (!IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+        return;
+    }
+    if (ExecuteWithShaderFilters(ctx, [&]() {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+        })) {
+        return;
+    }
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        if (TMVSBridge::PreDraw(ctx)) {
+            TMVSBridge::PostDraw(ctx, true, nullptr, nullptr);
+            return;
+        }
+        {
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+        }
+        DrawInstArgs args{ ctx, orig, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation };
+        TMVSBridge::PostDraw(ctx, false, RedrawInstThunk, &args);
+        return;
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+}
+
+void Impl_OMSetRenderTargetsAndUAVs(PFN_OMSetRenderTargetsAndUAVs orig, ID3D11DeviceContext* ctx, UINT NumRTVs,
+                                    ID3D11RenderTargetView* const* ppRenderTargetViews,
+                                    ID3D11DepthStencilView* pDepthStencilView,
+                                    UINT UAVStartSlot, UINT NumUAVs,
+                                    ID3D11UnorderedAccessView* const* ppUnorderedAccessViews,
+                                    const UINT* pUAVInitialCounts) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, NumRTVs, ppRenderTargetViews, pDepthStencilView,
+             UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, NumRTVs, ppRenderTargetViews, pDepthStencilView,
+             UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+    }
+    if (!ctx || !IsGameImmediateContext(ctx) || D3D11Hook::IsInOpenXRCall() || TMVSBridge::IsInside()) return;
+    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnOMSetRenderTargets(ctx, NumRTVs, ppRenderTargetViews, pDepthStencilView);
+    }
+}
+
+void Impl_OMSetRenderTargets(PFN_OMSetRenderTargets orig, ID3D11DeviceContext* ctx, UINT NumViews,
+                             ID3D11RenderTargetView* const* ppRenderTargetViews,
+                             ID3D11DepthStencilView* pDepthStencilView) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+        return;
+    }
+    {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+    }
+
+    if (!ctx || !IsGameImmediateContext(ctx) || t_inOpenXRCall || t_inPresent || TMVSBridge::IsInside()) {
+        return;
+    }
+
+    if (TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnOMSetRenderTargets(ctx, NumViews, ppRenderTargetViews, pDepthStencilView);
+    }
+
+    if (!pDepthStencilView || NumViews == 0 || !ppRenderTargetViews || !ppRenderTargetViews[0] ||
         GameHooks::IsRearMirrorPassActive() ||
         (!GameHooks::IsInRace() && !OpenXRManager::Get().IsStereoOverrideActive())) {
         return;
@@ -1233,16 +2030,28 @@ void STDMETHODCALLTYPE Hooked_OMSetRenderTargets(ID3D11DeviceContext* ctx, UINT 
     dTex->Release();
 }
 
-void STDMETHODCALLTYPE Hooked_OMSetBlendState(ID3D11DeviceContext* ctx, ID3D11BlendState* pBlendState,
-                                              const FLOAT BlendFactor[4], UINT SampleMask) {
-    if (OpenXRManager::Get().IsCapturingUIOnThisThread(ctx)) {
+void Impl_OMSetBlendState(PFN_OMSetBlendState orig, ID3D11DeviceContext* ctx, ID3D11BlendState* pBlendState,
+                          const FLOAT BlendFactor[4], UINT SampleMask) {
+    if (!orig) return;
+    if (t_inOrigD3DCall > 0) {
+        orig(ctx, pBlendState, BlendFactor, SampleMask);
+        return;
+    }
+    if (IsGameImmediateContext(ctx) && !TMVSBridge::IsInside() &&
+        OpenXRManager::Get().IsCapturingUIOnThisThread(ctx)) {
         ID3D11BlendState* uiState = OpenXRManager::Get().GetUIBlendState(pBlendState);
         if (uiState) {
-            g_originalOMSetBlendState(ctx, uiState, BlendFactor, SampleMask);
+            ScopedOrigD3DCall origGuard;
+            orig(ctx, uiState, BlendFactor, SampleMask);
             return;
         }
     }
-    g_originalOMSetBlendState(ctx, pBlendState, BlendFactor, SampleMask);
+    if (IsGameImmediateContext(ctx) && !TMVSBridge::IsInside() && !D3D11Hook::IsInOpenXRCall() &&
+        TMVSBridge::IsEnabled() && !GameHooks::IsRearMirrorPassActive()) {
+        TMVSBridge::OnOMSetBlendState(ctx, pBlendState);
+    }
+    ScopedOrigD3DCall origGuard;
+    orig(ctx, pBlendState, BlendFactor, SampleMask);
 }
 
 BOOL CALLBACK HookDeviceOnceCallback(PINIT_ONCE, PVOID param, PVOID*) {
@@ -1250,56 +2059,16 @@ BOOL CALLBACK HookDeviceOnceCallback(PINIT_ONCE, PVOID param, PVOID*) {
     if (!dev) return TRUE;
 
     void** vtable = *reinterpret_cast<void***>(dev);
+    HookVtableSlot(vtable, 11, reinterpret_cast<void*>(Hooked_CreateInputLayout),
+                   reinterpret_cast<void**>(&g_originalCreateInputLayout),
+                   "ID3D11Device::CreateInputLayout", false);
+    HookVtableSlot(vtable, 12, reinterpret_cast<void*>(Hooked_CreateVertexShader),
+                   reinterpret_cast<void**>(&g_originalCreateVertexShader),
+                   "ID3D11Device::CreateVertexShader", false);
     HookVtableSlot(vtable, 15, reinterpret_cast<void*>(Hooked_CreatePixelShader),
                    reinterpret_cast<void**>(&g_originalCreatePixelShader),
                    "ID3D11Device::CreatePixelShader", false);
     return TRUE;
-}
-
-BOOL CALLBACK HookContextOnceCallback(PINIT_ONCE, PVOID param, PVOID*) {
-    auto* ctx = static_cast<ID3D11DeviceContext*>(param);
-    if (!ctx) return TRUE;
-
-    void** vtable = *reinterpret_cast<void***>(ctx);
-    HookVtableSlot(vtable, 9,   reinterpret_cast<void*>(Hooked_PSSetShader),
-                   reinterpret_cast<void**>(&g_originalPSSetShader),
-                   "ID3D11DeviceContext::PSSetShader", false);
-    HookVtableSlot(vtable, 12,  reinterpret_cast<void*>(Hooked_DrawIndexed),
-                   reinterpret_cast<void**>(&g_originalDrawIndexed),
-                   "ID3D11DeviceContext::DrawIndexed", false);
-    HookVtableSlot(vtable, 13,  reinterpret_cast<void*>(Hooked_Draw),
-                   reinterpret_cast<void**>(&g_originalDraw),
-                   "ID3D11DeviceContext::Draw", false);
-    HookVtableSlot(vtable, 20,  reinterpret_cast<void*>(Hooked_DrawIndexedInstanced),
-                   reinterpret_cast<void**>(&g_originalDrawIndexedInstanced),
-                   "ID3D11DeviceContext::DrawIndexedInstanced", false);
-    HookVtableSlot(vtable, 21,  reinterpret_cast<void*>(Hooked_DrawInstanced),
-                   reinterpret_cast<void**>(&g_originalDrawInstanced),
-                   "ID3D11DeviceContext::DrawInstanced", false);
-    HookVtableSlot(vtable, 33,  reinterpret_cast<void*>(Hooked_OMSetRenderTargets),
-                   reinterpret_cast<void**>(&g_originalOMSetRenderTargets),
-                   "ID3D11DeviceContext::OMSetRenderTargets", false);
-    HookVtableSlot(vtable, 35,  reinterpret_cast<void*>(Hooked_OMSetBlendState),
-                   reinterpret_cast<void**>(&g_originalOMSetBlendState),
-                   "ID3D11DeviceContext::OMSetBlendState", false);
-    HookVtableSlot(vtable, 110, reinterpret_cast<void*>(Hooked_ClearState),
-                   reinterpret_cast<void**>(&g_originalClearState),
-                   "ID3D11DeviceContext::ClearState", false);
-    return TRUE;
-}
-
-void EnsureContextHookedFromSwapChain(IDXGISwapChain* pSwapChain) {
-    if (!pSwapChain) return;
-    ID3D11Device* device = nullptr;
-    if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&device))) && device) {
-        ID3D11DeviceContext* context = nullptr;
-        device->GetImmediateContext(&context);
-        D3D11Hook::OnDeviceCreated(device, context);
-        if (context) {
-            context->Release();
-        }
-        device->Release();
-    }
 }
 
 } // namespace
@@ -1310,17 +2079,73 @@ static BOOL CALLBACK InitMinHookOnce(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
-namespace D3D11Hook {
+namespace {
 
-void OnDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* immediateContext) {
-    if (!IsGameProcess() || IsInOpenXRCall()) return;
+void RegisterGameDeviceAndContext(ID3D11Device* device, ID3D11DeviceContext* immediateContext,
+                                  bool authoritativeFromSwapChain) {
+    if (!D3D11Hook::IsGameProcess() || D3D11Hook::IsInOpenXRCall()) return;
+    if (!authoritativeFromSwapChain && g_gameSwapChain.load(std::memory_order_acquire) != nullptr) {
+        ID3D11Device* existingDev = g_hookedDevice.load(std::memory_order_acquire);
+        if (existingDev != nullptr && device != existingDev) {
+            return;
+        }
+    }
+
     InitOnceExecuteOnce(&g_mhInitOnce, InitMinHookOnce, nullptr, nullptr);
     if (device) {
         InitOnceExecuteOnce(&g_hookDevOnce, HookDeviceOnceCallback, device, nullptr);
+        if (g_hookedDevice.load(std::memory_order_acquire) != device) {
+            device->AddRef();
+            ID3D11Device* prevDev = g_hookedDevice.exchange(device, std::memory_order_acq_rel);
+            if (prevDev) prevDev->Release();
+        }
+        ID3D10Multithread* mt10 = nullptr;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&mt10))) && mt10) {
+            HookMultithreadObject(mt10, "ID3D10Multithread::SetMultithreadProtected");
+            mt10->Release();
+        }
     }
     if (immediateContext) {
-        InitOnceExecuteOnce(&g_hookCtxOnce, HookContextOnceCallback, immediateContext, nullptr);
+        if (g_hookedImmediateCtx.load(std::memory_order_acquire) != immediateContext) {
+            immediateContext->AddRef();
+            ID3D11DeviceContext* prevCtx = g_hookedImmediateCtx.exchange(immediateContext, std::memory_order_acq_rel);
+            if (prevCtx) prevCtx->Release();
+        }
+        EnsureContextVtableHooked(immediateContext);
+        ID3D10Multithread* mt10Ctx = nullptr;
+        if (SUCCEEDED(immediateContext->QueryInterface(IID_PPV_ARGS(&mt10Ctx))) && mt10Ctx) {
+            HookMultithreadObject(mt10Ctx, "ID3D10Multithread::SetMultithreadProtected");
+            mt10Ctx->Release();
+        }
+        ID3D11Multithread* mt11 = nullptr;
+        if (SUCCEEDED(immediateContext->QueryInterface(IID_PPV_ARGS(&mt11))) && mt11) {
+            HookMultithreadObject(mt11, "ID3D11Multithread::SetMultithreadProtected");
+            mt11->Release();
+        }
     }
+    TMVSBridge::OnDeviceCreated(device, immediateContext);
+}
+
+void EnsureContextHookedFromSwapChain(IDXGISwapChain* pSwapChain) {
+    if (!pSwapChain) return;
+    ID3D11Device* device = nullptr;
+    if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&device))) && device) {
+        ID3D11DeviceContext* context = nullptr;
+        device->GetImmediateContext(&context);
+        RegisterGameDeviceAndContext(device, context, true);
+        if (context) {
+            context->Release();
+        }
+        device->Release();
+    }
+}
+
+} // namespace
+
+namespace D3D11Hook {
+
+void OnDeviceCreated(ID3D11Device* device, ID3D11DeviceContext* immediateContext) {
+    RegisterGameDeviceAndContext(device, immediateContext, false);
 }
 
 bool IsGameProcess() {
@@ -1339,8 +2164,10 @@ bool IsInOpenXRCall() {
 
 void CallOriginalOMSetBlendState(ID3D11DeviceContext* ctx, ID3D11BlendState* state, const FLOAT factor[4], UINT mask) {
     if (!ctx) return;
-    if (g_originalOMSetBlendState) {
-        g_originalOMSetBlendState(ctx, state, factor, mask);
+    PFN_OMSetBlendState orig = LookupSlotOriginal<PFN_OMSetBlendState>(ctx, 35, kSlot_OMSetBlendState);
+    if (orig) {
+        ScopedOrigD3DCall origGuard;
+        orig(ctx, state, factor, mask);
     } else {
         ctx->OMSetBlendState(state, factor, mask);
     }
@@ -1353,6 +2180,8 @@ void EnsureModReady() {
         VRLog::ResetLogFile();
         LOG("Trackmania 2 Native OpenXR VR Mod attached (Zero Openplanet).");
         LoadVRConfig();
+        VRAutotest::Initialize();
+        TMVSBridge::Initialize();
         GameHooks::Install();
         XInputHook::Install();
     }
@@ -1372,14 +2201,26 @@ static HRESULT WINAPI Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterv
 
     ScopedFlag presentGuard(t_inPresent);
 
+    if (ID3D11DeviceContext* imm = g_hookedImmediateCtx.load(std::memory_order_acquire)) {
+        EnsureContextVtableHooked(imm);
+    }
+
     DXGI_SWAP_CHAIN_DESC sd{};
+    HWND presentHwnd = nullptr;
     if (SUCCEEDED(pSwapChain->GetDesc(&sd))) {
-        OpenXRManager::Get().SetGameSwapChain(pSwapChain, sd.OutputWindow);
+        presentHwnd = sd.OutputWindow;
+        OpenXRManager::Get().SetGameSwapChain(pSwapChain, presentHwnd);
     } else {
         OpenXRManager::Get().SetGameSwapChain(pSwapChain, nullptr);
     }
 
-    if (!OpenXRManager::Get().IsInitialized()) {
+    if (VRAutotest::IsActive() && presentHwnd) {
+        VRAutotest::OnWindowAttached(presentHwnd);
+        VRSettingsUI::Get().AttachWindow(presentHwnd);
+    }
+
+    const bool skipOpenXR = VRAutotest::IsActive() && !VRAutotest::IsMockHmdEnabled();
+    if (!skipOpenXR && !OpenXRManager::Get().IsInitialized()) {
         ULONGLONG now = GetTickCount64();
         if (now - lastInitAttempt >= 2000) {
             lastInitAttempt = now;
@@ -1389,7 +2230,7 @@ static HRESULT WINAPI Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterv
                 ID3D11DeviceContext* context = nullptr;
                 device->GetImmediateContext(&context);
                 if (context) {
-                    OnDeviceCreated(device, context);
+                    RegisterGameDeviceAndContext(device, context, true);
                     bool ok = false;
                     {
                         ScopedFlag xrGuard(t_inOpenXRCall);
@@ -1411,24 +2252,31 @@ static HRESULT WINAPI Hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterv
     }
 
     bool disableVsync = false;
-    if (OpenXRManager::Get().IsInitialized()) {
-        ID3D11Texture2D* backBuffer = nullptr;
-        if (SUCCEEDED(pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
-            {
-                ScopedFlag xrGuard(t_inOpenXRCall);
-                OpenXRManager::Get().OnPresent(backBuffer, disableVsync);
-            }
-            backBuffer->Release();
-        }
-    } else {
-        ID3D11Texture2D* backBuffer = nullptr;
-        if (SUCCEEDED(pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
-            {
-                ScopedFlag xrGuard(t_inOpenXRCall);
+    ID3D11Texture2D* backBuffer = nullptr;
+    if (SUCCEEDED(pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
+        TMVSBridge::OnPresent(pSwapChain, backBuffer);
+        if (OpenXRManager::Get().IsInitialized()) {
+            ScopedFlag xrGuard(t_inOpenXRCall);
+            OpenXRManager::Get().OnPresent(backBuffer, disableVsync);
+        } else {
+            ScopedFlag xrGuard(t_inOpenXRCall);
+            if (VRAutotest::IsActive()) {
+                ID3D11Device* device = nullptr;
+                if (SUCCEEDED(pSwapChain->GetDevice(IID_PPV_ARGS(&device))) && device) {
+                    ID3D11DeviceContext* context = nullptr;
+                    device->GetImmediateContext(&context);
+                    if (context) {
+                        VRAutotest::OnFlatPresent(device, context, pSwapChain, backBuffer);
+                        context->Release();
+                    }
+                    device->Release();
+                }
+                disableVsync = true;
+            } else {
                 VRSettingsUI::Get().TickFlatMode(pSwapChain, backBuffer);
             }
-            backBuffer->Release();
         }
+        backBuffer->Release();
     }
 
     UINT effectiveSync = disableVsync ? 0u : SyncInterval;
@@ -1459,6 +2307,7 @@ static HRESULT WINAPI Hooked_ResizeBuffers(IDXGISwapChain* pSwapChain, UINT Buff
     {
         ScopedFlag xrGuard(t_inOpenXRCall);
         ReleaseCockpitExposureResources();
+        TMVSBridge::OnResizeBuffers(Width, Height);
         OpenXRManager::Get().OnResizeBuffers();
     }
     HRESULT hr = g_originalResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
@@ -1485,7 +2334,11 @@ void OnSwapChainCreated(IDXGISwapChain* pSwapChain) {
         DXGI_SWAP_CHAIN_DESC sd{};
         HWND hwnd = SUCCEEDED(pSwapChain->GetDesc(&sd)) ? sd.OutputWindow : nullptr;
         OpenXRManager::Get().SetGameSwapChain(pSwapChain, hwnd);
+        if (hwnd) {
+            VRAutotest::OnWindowAttached(hwnd);
+        }
     }
+    TMVSBridge::OnSwapChainCreated(pSwapChain);
 
     bool expected = false;
     if (!g_hooksInstalled.compare_exchange_strong(expected, true)) {
@@ -1526,6 +2379,7 @@ void OnSwapChainCreated(IDXGISwapChain* pSwapChain) {
 }
 
 void Shutdown(bool processTerminating) {
+    VRAutotest::Shutdown(processTerminating);
     g_gameSwapChain.store(nullptr, std::memory_order_release);
     if (!processTerminating) {
         XInputHook::Uninstall();
@@ -1534,6 +2388,7 @@ void Shutdown(bool processTerminating) {
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
         }
+        TMVSBridge::Shutdown(false);
         VRSettingsUI::Get().Shutdown();
         OpenXRManager::Get().Shutdown();
         ReleaseCockpitExposureResources();
@@ -1541,6 +2396,14 @@ void Shutdown(bool processTerminating) {
         AcquireSRWLockExclusive(&g_trackedPSLock);
         g_trackedPSMap.clear();
         ReleaseSRWLockExclusive(&g_trackedPSLock);
+        ID3D11DeviceContext* hookedImm = g_hookedImmediateCtx.exchange(nullptr, std::memory_order_acq_rel);
+        if (hookedImm) {
+            hookedImm->Release();
+        }
+        ID3D11Device* hookedDev = g_hookedDevice.exchange(nullptr, std::memory_order_acq_rel);
+        if (hookedDev) {
+            hookedDev->Release();
+        }
         if (g_cachedContext) {
             g_cachedContext->Release();
             g_cachedContext = nullptr;

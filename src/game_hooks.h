@@ -261,4 +261,5 @@ namespace GameHooks {
     uint32_t GetCarModelVersion();
     void GetLastSceneDepthParams(float& outNearZ, float& outFarZ, uint32_t& outZMode);
     bool GetLastCameraWorldPos(float outPos[3]);
+    uintptr_t GetCurrentRootMapPtr();
 }

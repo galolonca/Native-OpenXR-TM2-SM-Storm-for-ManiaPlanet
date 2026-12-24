@@ -1,9 +1,12 @@
 #include "openxr_manager.h"
 #include "d3d11_hook.h"
 #include "game_hooks.h"
+#include "xinput_hook.h"
 #include "vr_config.h"
 #include "vr_settings_ui.h"
 #include "vr_cockpit_overlay.h"
+#include "tmvs_bridge.h"
+#include "vr_autotest.h"
 #include "log.h"
 #include "openxr/openxr_loader_negotiation.h"
 
@@ -1092,6 +1095,7 @@ bool OpenXRManager::IsCapturingUIOnThisThread(ID3D11DeviceContext* ctx) const {
 }
 
 bool OpenXRManager::GetDesiredRenderSize(uint32_t& outW, uint32_t& outH) const {
+    if (m_mockHmdMode) return false;
     if (!m_initialized.load(std::memory_order_acquire) ||
         !m_nativeResRuntimeOk.load(std::memory_order_relaxed)) {
         return false;
@@ -1101,14 +1105,26 @@ bool OpenXRManager::GetDesiredRenderSize(uint32_t& outW, uint32_t& outH) const {
     if (recW < 640 || recH < 640) return false;
 
     bool enabled = true;
+    bool squareAspect = false;
     float scale = 1.0f;
     {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         const VRConfig& cfg = GetVRConfig();
         enabled = cfg.nativeVrResolution;
+        squareAspect = cfg.vrSquareAspectRender;
         scale = std::clamp(cfg.vrResolutionScale, 0.50f, 1.50f);
     }
     if (!enabled) return false;
+
+    if (squareAspect) {
+        auto align16 = [](double v) -> uint32_t {
+            uint32_t r = static_cast<uint32_t>(std::lround(v / 16.0)) * 16u;
+            return std::clamp(r, 1024u, 3072u);
+        };
+        outW = align16(static_cast<double>(recW) * static_cast<double>(scale));
+        outH = align16(static_cast<double>(recH) * static_cast<double>(scale));
+        return true;
+    }
 
     double recPixels = static_cast<double>(recW) * static_cast<double>(recH);
     double targetH = std::sqrt(recPixels * (9.0 / 16.0)) * 1.09 * static_cast<double>(scale);
@@ -1119,6 +1135,7 @@ bool OpenXRManager::GetDesiredRenderSize(uint32_t& outW, uint32_t& outH) const {
 }
 
 bool OpenXRManager::ShouldPreventFullscreen() const {
+    if (VRAutotest::IsActive()) return true;
     if (!m_nativeResRuntimeOk.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lock(GetVRConfigMutex());
     return GetVRConfig().nativeVrResolution;
@@ -1143,6 +1160,7 @@ void OpenXRManager::NotifyFullscreenBlocked() {
 }
 
 void OpenXRManager::EnsureBorderlessWindowFit(HWND hwnd) {
+    if (VRAutotest::IsActive()) return;
     bool wasBlocked = m_blockedFullscreen.exchange(false, std::memory_order_acq_rel);
     if (!hwnd || !IsWindow(hwnd) || !IsNativeVrResolutionActive()) {
         return;
@@ -2259,6 +2277,7 @@ void OpenXRManager::ReleaseCopyTexture() {
 
 void OpenXRManager::ReleaseDualLeftTexture() {
     if (m_dualLeftSRV) { m_dualLeftSRV->Release(); m_dualLeftSRV = nullptr; }
+    if (m_dualLeftRTV) { m_dualLeftRTV->Release(); m_dualLeftRTV = nullptr; }
     if (m_dualLeftTex) { m_dualLeftTex->Release(); m_dualLeftTex = nullptr; }
     m_dualLeftW = 0;
     m_dualLeftH = 0;
@@ -2287,12 +2306,20 @@ bool OpenXRManager::EnsureDualLeftTexture(const D3D11_TEXTURE2D_DESC& bbDesc) {
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 
     HRESULT hr = m_d3d11Device->CreateTexture2D(&desc, nullptr, &m_dualLeftTex);
     if (FAILED(hr) || !m_dualLeftTex) {
         LOG("ERROR: CreateTexture2D for dualLeftTex failed (hr=0x%08X, fmt=%d)", hr, desc.Format);
         return false;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.Format = bbDesc.Format;
+    rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvDesc.Texture2D.MipSlice = 0;
+    if (FAILED(m_d3d11Device->CreateRenderTargetView(m_dualLeftTex, &rtvDesc, &m_dualLeftRTV))) {
+        m_dualLeftRTV = nullptr; // Fallback to CopyResource if RTV unsupported for this format
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -4082,12 +4109,79 @@ bool OpenXRManager::BuildPerfMonitorQuadLayer(const VRPerfMetrics& perf, bool ru
     return true;
 }
 
+void OpenXRManager::UpdateMockHmdViews() {
+    float yawRad = 0.0f, pitchRad = 0.0f, posOff[3] = {};
+    VRAutotest::GetMockHmdPose(yawRad, pitchRad, posOff);
+
+    const XrQuaternionf qYaw = QuatFromAxisAngleXR({ 0.0f, 1.0f, 0.0f }, yawRad);
+    const XrQuaternionf qPitch = QuatFromAxisAngleXR({ 1.0f, 0.0f, 0.0f }, pitchRad);
+    const XrQuaternionf qHead = NormalizeQuatXR(MulQuatXR(qYaw, qPitch));
+    const XrVector3f headPos{ posOff[0], posOff[1], posOff[2] };
+
+    constexpr float kHalfIpd = 0.032f;
+    const XrVector3f leftOff = RotateVecXR(qHead, { -kHalfIpd, 0.0f, 0.0f });
+    const XrVector3f rightOff = RotateVecXR(qHead, { kHalfIpd, 0.0f, 0.0f });
+
+    XrView v[2] = {};
+    v[0].type = XR_TYPE_VIEW;
+    v[0].pose.orientation = qHead;
+    v[0].pose.position = { headPos.x + leftOff.x, headPos.y + leftOff.y, headPos.z + leftOff.z };
+    v[0].fov = { -0.82f, 0.76f, 0.76f, -0.80f };
+
+    v[1].type = XR_TYPE_VIEW;
+    v[1].pose.orientation = qHead;
+    v[1].pose.position = { headPos.x + rightOff.x, headPos.y + rightOff.y, headPos.z + rightOff.z };
+    v[1].fov = { -0.76f, 0.82f, 0.76f, -0.80f };
+
+    std::lock_guard<std::mutex> lock(m_poseMutex);
+    m_latchedViews[0] = v[0];
+    m_latchedViews[1] = v[1];
+    m_views[0] = v[0];
+    m_views[1] = v[1];
+    m_headPos = headPos;
+    m_headQuat = qHead;
+    m_hasValidPose = true;
+    if (!m_hasRecentered) {
+        m_recenterPos = { 0.0f, 0.0f, 0.0f };
+        m_recenterYaw = 0.0f;
+        m_hasRecentered = true;
+    }
+}
+
 bool OpenXRManager::Initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     if (m_initialized.load()) return true;
     if (!device || !context) return false;
 
     m_d3d11Device = device;
     m_d3d11Context = context;
+
+    if (VRAutotest::IsMockHmdEnabled()) {
+        m_mockHmdMode = true;
+        uint32_t mw = 1280, mh = 720;
+        VRAutotest::GetOverrideSwapChainSize(mw, mh);
+        m_viewConfigs[0].recommendedImageRectWidth = mw;
+        m_viewConfigs[0].recommendedImageRectHeight = mh;
+        m_viewConfigs[1] = m_viewConfigs[0];
+        if (!InitBlitResources()) {
+            m_mockHmdMode = false;
+            ResetOpenXRResources(false);
+            return false;
+        }
+        if (HWND hwnd = m_gameHwnd.load(std::memory_order_acquire)) {
+            VRSettingsUI::Get().AttachWindow(hwnd);
+        }
+        GetStereoMethodAtomic().store(VR_STEREO_DUAL_EYE, std::memory_order_relaxed);
+        m_sessionRunning.store(true, std::memory_order_release);
+        m_sessionState = XR_SESSION_STATE_FOCUSED;
+        m_frameActive = true;
+        m_frameActiveAtomic.store(true, std::memory_order_release);
+        m_xrShouldRender.store(true, std::memory_order_release);
+        m_frameState.shouldRender = XR_TRUE;
+        UpdateMockHmdViews();
+        m_initialized.store(true, std::memory_order_release);
+        LOG("OpenXRManager initialized in MOCK HMD autotest mode (%ux%u, Dual-Eye Stereo)", mw, mh);
+        return true;
+    }
 
     if (!LoadOpenXRRuntime()) return false;
     if (!CreateInstance()) {
@@ -4172,6 +4266,7 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
 
     m_initialized.store(false, std::memory_order_release);
     m_sessionRunning.store(false, std::memory_order_release);
+    m_mockHmdMode = false;
     m_sessionState = XR_SESSION_STATE_UNKNOWN;
     m_frameActive = false;
     m_frameActiveAtomic.store(false, std::memory_order_release);
@@ -4344,6 +4439,29 @@ bool OpenXRManager::ShouldUseDualEyeThisFrame() const {
            GameHooks::IsDualEyeHookReady();
 }
 
+uint32_t OpenXRManager::GetCurrentTargetEye() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_poseMutex));
+    return (m_targetEye <= 1) ? m_targetEye : 0;
+}
+
+void OpenXRManager::BeginNonDualEyeTMVSFrame() {
+    if (!TMVSBridge::IsEnabled()) return;
+    TMVSBridge::BeginVrFrame();
+    TMVSBridge::BeginEyePass(static_cast<int>(GetCurrentTargetEye()), false);
+}
+
+void OpenXRManager::FinishTMVSEyePass(int eyeIdx) {
+    if (!TMVSBridge::IsEnabled() || !m_d3d11Context) return;
+    IDXGISwapChain* sc = m_gameSwapChain.load(std::memory_order_acquire);
+    if (!sc) return;
+    ID3D11Texture2D* bbTex = nullptr;
+    if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bbTex))) || !bbTex) {
+        return;
+    }
+    TMVSBridge::FinishEyePass(eyeIdx, m_d3d11Context, bbTex);
+    bbTex->Release();
+}
+
 void OpenXRManager::BeginDualEyeFrame() {
     {
         std::lock_guard<std::mutex> lock(m_poseMutex);
@@ -4353,6 +4471,10 @@ void OpenXRManager::BeginDualEyeFrame() {
     m_dualLeftWorldRendered.store(false, std::memory_order_release);
     m_dualLeftCaptured.store(false, std::memory_order_release);
     m_dualLeftDepthValid.store(false, std::memory_order_release);
+    if (TMVSBridge::IsEnabled()) {
+        TMVSBridge::BeginVrFrame();
+        TMVSBridge::BeginEyePass(0, true);
+    }
 }
 
 bool OpenXRManager::WasDualEyeLeftWorldRendered() const {
@@ -4380,10 +4502,16 @@ bool OpenXRManager::CaptureDualEyeLeftFromBackBuffer() {
         return false;
     }
 
-    if (bbDesc.SampleDesc.Count > 1u) {
-        m_d3d11Context->ResolveSubresource(m_dualLeftTex, 0, bbTex, 0, bbDesc.Format);
-    } else {
-        m_d3d11Context->CopyResource(m_dualLeftTex, bbTex);
+    bool directWritten = false;
+    if (TMVSBridge::IsEnabled() && m_dualLeftRTV) {
+        directWritten = TMVSBridge::FinishEyePass(0, m_d3d11Context, bbTex, m_dualLeftRTV);
+    }
+    if (!directWritten) {
+        if (bbDesc.SampleDesc.Count > 1u) {
+            m_d3d11Context->ResolveSubresource(m_dualLeftTex, 0, bbTex, 0, bbDesc.Format);
+        } else {
+            m_d3d11Context->CopyResource(m_dualLeftTex, bbTex);
+        }
     }
     bbTex->Release();
 
@@ -4429,6 +4557,9 @@ bool OpenXRManager::FinishDualEyeLeftPass() {
         std::lock_guard<std::mutex> lock(m_poseMutex);
         m_targetEye = 1;
         m_appliedEye = 0xFFFFFFFFu;
+    }
+    if (TMVSBridge::IsEnabled()) {
+        TMVSBridge::BeginEyePass(1, true);
     }
     return true;
 }
@@ -4503,7 +4634,7 @@ void OpenXRManager::UpdateMenuCameraFrustum(float tanLeft, float tanRight, float
     const float spanY = tanTop - tanBottom;
     if (spanX <= 0.1f || spanY <= 0.1f) return;
     const float aspect = spanX / spanY;
-    if (aspect < 1.2f || aspect > 2.4f) return;
+    if (aspect < 0.75f || aspect > 2.4f) return;
 
     const float midX = 0.5f * (tanLeft + tanRight);
     const float midY = 0.5f * (tanBottom + tanTop);
@@ -7749,6 +7880,23 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
             std::lock_guard<std::mutex> lock(m_ctrlMutex);
             m_ctrlInput = nextIn;
         }
+        if (XInputHook::IsInstalled()) {
+            const uint64_t lastPoll = XInputHook::GetLastSlot0PollMs();
+            static ULONGLONG s_lastRescanMs = 0;
+            static int s_rescanAttempts = 0;
+            if (lastPoll != 0 && nowCtrl >= lastPoll && (nowCtrl - lastPoll) <= 2000) {
+                s_rescanAttempts = 0;
+            } else if (s_rescanAttempts < 3 && (s_lastRescanMs == 0 || (nowCtrl - s_lastRescanMs) >= 3000)) {
+                HWND hwnd = m_gameHwnd.load(std::memory_order_acquire);
+                if (hwnd && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, WM_DEVICECHANGE, 0x0007 /*DBT_DEVNODES_CHANGED*/, 0);
+                    s_lastRescanMs = nowCtrl;
+                    ++s_rescanAttempts;
+                    LOG("Requested ManiaPlanet XInput device rescan via WM_DEVICECHANGE (attempt %d, lastPoll=%llu)",
+                        s_rescanAttempts, static_cast<unsigned long long>(lastPoll));
+                }
+            }
+        }
         m_lastTrigL = trigL;
         m_lastTrigR = trigR;
         UpdateLaserPointer(quadInteractive, quadPose, quadW, quadH, trigL, trigR);
@@ -8498,6 +8646,47 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     outDisableVsync = false;
     GameHooks::OnFrameEnd();
     if (!m_initialized.load() || !gameBackBuffer) return;
+
+    if (m_mockHmdMode) {
+        outDisableVsync = true;
+        D3D11_TEXTURE2D_DESC bbDesc{};
+        gameBackBuffer->GetDesc(&bbDesc);
+        if (bbDesc.Width == 0 || bbDesc.Height == 0) return;
+
+        const bool hooksReady = GameHooks::IsInstalled();
+        const bool worldRendered = m_worldRenderedThisFrame.exchange(false, std::memory_order_relaxed);
+        if (worldRendered) {
+            m_noWorldFrameCount = 0;
+        } else if (m_noWorldFrameCount < 1000) {
+            ++m_noWorldFrameCount;
+        }
+        const bool wantFullVR = hooksReady && (m_noWorldFrameCount <= 20);
+        m_stereoOverrideActive.store(wantFullVR, std::memory_order_relaxed);
+
+        const bool hasUI = m_uiCapturedThisFrame.exchange(false, std::memory_order_relaxed);
+        const bool dualLeftReady = m_dualLeftCaptured.exchange(false, std::memory_order_acq_rel);
+        m_dualLeftWorldRendered.store(false, std::memory_order_relaxed);
+        const bool useDualFrame = wantFullVR && dualLeftReady &&
+                                  m_dualLeftTex != nullptr &&
+                                  m_dualLeftW == bbDesc.Width && m_dualLeftH == bbDesc.Height;
+
+        ID3D11Texture2D* rightEyeTex = (hasUI && m_worldCleanTex) ? m_worldCleanTex : gameBackBuffer;
+        VRAutotest::OnMockHmdPresent(m_d3d11Device, m_d3d11Context,
+                                     m_dualLeftTex, rightEyeTex,
+                                     useDualFrame, wantFullVR);
+
+        UpdateMockHmdViews();
+        {
+            std::lock_guard<std::mutex> lock(m_poseMutex);
+            m_targetEye = 0;
+            m_appliedEye = 0xFFFFFFFFu;
+        }
+        m_frameActive = true;
+        m_frameActiveAtomic.store(true, std::memory_order_release);
+        m_xrShouldRender.store(true, std::memory_order_release);
+        m_frameState.shouldRender = XR_TRUE;
+        return;
+    }
 
     XrEventDataBuffer ev{ XR_TYPE_EVENT_DATA_BUFFER };
     while (m_xrPollEvent(m_instance, &ev) == XR_SUCCESS) {

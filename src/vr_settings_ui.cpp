@@ -3,6 +3,9 @@
 #include "openxr_manager.h"
 #include "game_hooks.h"
 #include "d3d11_hook.h"
+#include "tmvs_bridge.h"
+#include "vr_autotest.h"
+#include "vr_rtx.h"
 #include "log.h"
 
 #include <d3dcompiler.h>
@@ -79,6 +82,7 @@ enum SettingsPage : int {
     PAGE_SM_HUD,
     PAGE_SM_BINDS,
     PAGE_GEN_DISPLAY,
+    PAGE_GEN_SHADERS,
     PAGE_GEN_EDITORS,
     PAGE_GEN_CONTROLLERS,
     PAGE_GEN_KEYBINDS,
@@ -163,6 +167,8 @@ enum WidgetAction : int {
     ACT_STEREO_METHOD,
     ACT_TOGGLE_NATIVE_RES,
     ACT_RES_SCALE,
+    ACT_TOGGLE_SQUARE_ASPECT,
+    ACT_TOGGLE_REUSE_PSSM,
     ACT_MIRROR_MODE,
     ACT_MIRROR_ZOOM,
     ACT_TOGGLE_HUD_LOCK,
@@ -247,7 +253,107 @@ enum WidgetAction : int {
     ACT_SM_HUD_PANEL_WIDTH_INC,
     ACT_SM_PLACE_HUD_PANEL,
     ACT_SM_ENABLE_ALL_HUD_PANELS,
-    ACT_SM_RESET_ALL_HUD_PANELS
+    ACT_SM_RESET_ALL_HUD_PANELS,
+
+    // General -> TM-Vibrant-Shaders (TMVS)
+    ACT_TMVS_TOGGLE_ENABLED,
+    ACT_TMVS_PRESET_STEP,
+    ACT_TMVS_INTENSITY_STEP,
+    ACT_TMVS_TOGGLE_AUTO_MOOD,
+    ACT_TMVS_TOGGLE_MAP_LOOKS,
+    ACT_TMVS_VR_QUALITY_STEP,
+    ACT_TMVS_TOGGLE_AUTO_QUALITY,
+    ACT_TMVS_TARGET_FPS_STEP,
+    ACT_TMVS_COPY_SHARE,
+    ACT_TMVS_PASTE_SHARE,
+    ACT_TMVS_RESET_PRESET,
+    ACT_TMVS_RESET_EXP,
+
+    // TMVS Lighting & Sky
+    ACT_TMVS_AO,
+    ACT_TMVS_SHADOWS,
+    ACT_TMVS_SOFT_SHADOWS,
+    ACT_TMVS_GI,
+    ACT_TMVS_NEON_LIGHT,
+    ACT_TMVS_FLOODLIGHTS,
+    ACT_TMVS_BLOOM,
+    ACT_TMVS_VOLUMETRIC,
+    ACT_TMVS_GOD_RAYS,
+    ACT_TMVS_HEADLIGHTS,
+    ACT_TMVS_NEON_TRAIL,
+    ACT_TMVS_SKY_MODE,
+    ACT_TMVS_GAME_NIGHT,
+    ACT_TMVS_NIGHT_DEPTH,
+    ACT_TMVS_ENGINE_MOON,
+    ACT_TMVS_BH_MOON,
+    ACT_TMVS_SKY_BRIGHT,
+    ACT_TMVS_SKY_ROT,
+    ACT_TMVS_FOG,
+
+    // TMVS Weather, Water & Color
+    ACT_TMVS_RAIN,
+    ACT_TMVS_SNOW,
+    ACT_TMVS_SNOW_COVER,
+    ACT_TMVS_WETNESS,
+    ACT_TMVS_LIGHTNING,
+    ACT_TMVS_SPRAY,
+    ACT_TMVS_WEATHER_SOUND,
+    ACT_TMVS_WATER_CLARITY,
+    ACT_TMVS_WATER_LOOK,
+    ACT_TMVS_EXPOSURE,
+    ACT_TMVS_CONTRAST,
+    ACT_TMVS_SATURATION,
+    ACT_TMVS_VIBRANCE,
+    ACT_TMVS_TEMPERATURE,
+    ACT_TMVS_TONE_CURVE,
+    ACT_TMVS_AA,
+    ACT_TMVS_SHARPEN,
+    ACT_TMVS_AUTO_SUPPRESS_SHARPEN,
+    ACT_TMVS_HDR_STAGE,
+    ACT_TMVS_ENGINE_LIGHTS,
+
+    // TMVS [EXP] Risky VR Gates + Params
+    ACT_TMVS_EXP_LENS_DROPS,
+    ACT_TMVS_EXP_ROAD_REFL,
+    ACT_TMVS_EXP_PUDDLES,
+    ACT_TMVS_EXP_REFL_STR,
+    ACT_TMVS_EXP_VOL_CLOUDS,
+    ACT_TMVS_EXP_CLOUD_STR,
+    ACT_TMVS_EXP_MOTION_BLUR,
+    ACT_TMVS_EXP_MB_STR,
+    ACT_TMVS_EXP_DOF,
+    ACT_TMVS_EXP_DOF_STR,
+    ACT_TMVS_EXP_LENS_FLARE,
+    ACT_TMVS_EXP_FLARE_STR,
+    ACT_TMVS_EXP_CA,
+    ACT_TMVS_EXP_CA_STR,
+    ACT_TMVS_EXP_VIG_GRAIN,
+    ACT_TMVS_EXP_VIG_STR,
+    ACT_TMVS_EXP_GRAIN_STR,
+    ACT_TMVS_EXP_TWEAKS,
+    ACT_TMVS_EXP_VIEW_DIST,
+    ACT_TMVS_EXP_BLOCK_DETAIL,
+    ACT_TMVS_EXP_DEBUG_TOGGLE,
+    ACT_TMVS_EXP_DEBUG_VIEW,
+
+    // [EXP] Experimental Ray Tracing (Voxel GI / Hardware DXR)
+    ACT_SHADERS_SUBTAB,
+    ACT_RTX_SET_MODE,
+    ACT_RTX_MODE,
+    ACT_RTX_QUALITY,
+    ACT_RTX_REFL_QUALITY,
+    ACT_RTX_GI,
+    ACT_RTX_REFL,
+    ACT_RTX_SHADOW,
+    ACT_RTX_RANGE,
+    ACT_RTX_DEBUG_VIEW,
+    ACT_RTX_SET_STYLE,
+    ACT_RTX_CLEARCOAT,
+    ACT_RTX_ROAD_SHEEN,
+    ACT_RTX_WET_ASPHALT,
+    ACT_RTX_LOCAL_SPEC,
+    ACT_RTX_FOLIAGE_GLOW,
+    ACT_RTX_ATMO_GLOW
 };
 
 bool IsRepeatableAction(int action) {
@@ -296,6 +402,49 @@ bool IsRepeatableAction(int action) {
         case ACT_SM_HUD_OPACITY:
         case ACT_SM_HUD_PANEL_WIDTH_DEC:
         case ACT_SM_HUD_PANEL_WIDTH_INC:
+        case ACT_TMVS_AO:
+        case ACT_TMVS_SHADOWS:
+        case ACT_TMVS_SOFT_SHADOWS:
+        case ACT_TMVS_GI:
+        case ACT_TMVS_NEON_LIGHT:
+        case ACT_TMVS_FLOODLIGHTS:
+        case ACT_TMVS_BLOOM:
+        case ACT_TMVS_VOLUMETRIC:
+        case ACT_TMVS_GOD_RAYS:
+        case ACT_TMVS_HEADLIGHTS:
+        case ACT_TMVS_NEON_TRAIL:
+        case ACT_TMVS_NIGHT_DEPTH:
+        case ACT_TMVS_BH_MOON:
+        case ACT_TMVS_SKY_BRIGHT:
+        case ACT_TMVS_SKY_ROT:
+        case ACT_TMVS_FOG:
+        case ACT_TMVS_RAIN:
+        case ACT_TMVS_SNOW:
+        case ACT_TMVS_SNOW_COVER:
+        case ACT_TMVS_WETNESS:
+        case ACT_TMVS_LIGHTNING:
+        case ACT_TMVS_SPRAY:
+        case ACT_TMVS_WEATHER_SOUND:
+        case ACT_TMVS_WATER_CLARITY:
+        case ACT_TMVS_EXPOSURE:
+        case ACT_TMVS_CONTRAST:
+        case ACT_TMVS_SATURATION:
+        case ACT_TMVS_VIBRANCE:
+        case ACT_TMVS_TEMPERATURE:
+        case ACT_TMVS_SHARPEN:
+        case ACT_RTX_GI:
+        case ACT_RTX_REFL:
+        case ACT_RTX_SHADOW:
+        case ACT_RTX_RANGE:
+        case ACT_TMVS_EXP_PUDDLES:
+        case ACT_TMVS_EXP_REFL_STR:
+        case ACT_TMVS_EXP_CLOUD_STR:
+        case ACT_TMVS_EXP_MB_STR:
+        case ACT_TMVS_EXP_DOF_STR:
+        case ACT_TMVS_EXP_FLARE_STR:
+        case ACT_TMVS_EXP_CA_STR:
+        case ACT_TMVS_EXP_VIG_STR:
+        case ACT_TMVS_EXP_GRAIN_STR:
             return true;
         default:
             return false;
@@ -495,6 +644,102 @@ const wchar_t* GetUpscalerModeLoc(int mode, bool ru) {
         case VR_UPSCALE_FSR1: return L"AMD FSR 1.0";
         case VR_UPSCALE_NIS:  return L"NVIDIA NIS";
         default:              return ru ? L"Выкл / CAS" : L"Off / CAS";
+    }
+}
+
+const wchar_t* GetTmvsIntensityLoc(int lvl, bool ru) {
+    switch (std::clamp(lvl, 0, 3)) {
+        case 0:  return ru ? L"Низкая" : L"Low";
+        case 1:  return ru ? L"Средняя" : L"Medium";
+        case 2:  return ru ? L"Высокая" : L"High";
+        default: return ru ? L"Экстрим" : L"Extreme";
+    }
+}
+
+const wchar_t* GetTmvsVrQualityLoc(int q, bool ru) {
+    switch (std::clamp(q, 0, 2)) {
+        case 0:  return ru ? L"Полное" : L"Full";
+        case 1:  return ru ? L"Баланс VR" : L"Balanced VR";
+        default: return ru ? L"Быстрое VR" : L"Fast VR";
+    }
+}
+
+const wchar_t* GetTmvsSmaaLoc(int q, bool ru) {
+    switch (std::clamp(q, 0, 3)) {
+        case 0:  return ru ? L"Выкл" : L"Off";
+        case 1:  return ru ? L"Средн." : L"Medium";
+        case 2:  return ru ? L"Высок." : L"High";
+        default: return ru ? L"Ультра" : L"Ultra";
+    }
+}
+
+const wchar_t* GetTmvsSkyModeLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 5)) {
+        case 1:  return ru ? L"Ясное небо" : L"Clear Sky";
+        case 2:  return ru ? L"Звёздная ночь" : L"Starry Night";
+        case 3:  return ru ? L"Чёрная дыра" : L"Black Hole";
+        case 4:  return ru ? L"Сев. сияние" : L"Aurora";
+        case 5:  return ru ? L"Мир-кольцо" : L"Ring World";
+        default: return ru ? L"Игровое" : L"Game";
+    }
+}
+
+const wchar_t* GetTmvsMoonModeLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 2)) {
+        case 1:  return ru ? L"Чёрная дыра" : L"Black Hole";
+        case 2:  return ru ? L"Выкл" : L"Off";
+        default: return ru ? L"Игровая" : L"Game";
+    }
+}
+
+const wchar_t* GetTmvsWaterLookLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 3)) {
+        case 0:  return ru ? L"Игровая" : L"Game";
+        case 1:  return ru ? L"Прозрачная" : L"Clear";
+        case 2:  return ru ? L"Зеркальная" : L"Reflective";
+        default: return ru ? L"Спокойная" : L"Calm";
+    }
+}
+
+const wchar_t* GetTmvsToneCurveLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 3)) {
+        case 0:  return ru ? L"Движок" : L"Engine";
+        case 2:  return L"ACES";
+        case 3:  return L"AgX";
+        default: return L"TMVS";
+    }
+}
+
+const wchar_t* GetTmvsDebugViewLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 7)) {
+        case 1:  return ru ? L"Глубина" : L"Depth";
+        case 2:  return ru ? L"Нормали" : L"Normals";
+        case 3:  return L"AO";
+        case 4:  return ru ? L"Тени солнца" : L"Sun Shadows";
+        case 5:  return ru ? L"Лучи света" : L"God Rays";
+        case 6:  return L"Bloom";
+        case 7:  return ru ? L"Длинные тени" : L"Long Shadows";
+        default: return ru ? L"Выкл" : L"Off";
+    }
+}
+
+const wchar_t* GetTmvsViewDistLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 4)) {
+        case 1:  return L"1500 m";
+        case 2:  return L"1000 m";
+        case 3:  return L"700 m";
+        case 4:  return L"500 m";
+        default: return ru ? L"Игра" : L"Game";
+    }
+}
+
+const wchar_t* GetTmvsBlockDetailLoc(int m, bool ru) {
+    switch (std::clamp(m, 0, 4)) {
+        case 1:  return L"1.5x";
+        case 2:  return L"2x";
+        case 3:  return L"4x";
+        case 4:  return L"Max";
+        default: return ru ? L"Игра" : L"Game";
     }
 }
 
@@ -999,6 +1244,15 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
         m_dirty.store(true, std::memory_order_release);
         return;
     }
+    if (action == ACT_SHADERS_SUBTAB) {
+        m_shaderSubTab = std::clamp(param, 0, 3);
+        m_scrollY = 0;
+        m_maxScrollY = 0;
+        m_hoverWidgetId = -1;
+        m_hoverTipWidgetId = -1;
+        m_dirty.store(true, std::memory_order_release);
+        return;
+    }
     if (action == ACT_SCROLL_STEP) {
         if (m_maxScrollY > 0) {
             const int nextS = std::clamp(m_scrollY + param, 0, m_maxScrollY);
@@ -1279,6 +1533,26 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 SaveVRConfigUnlocked(cfg);
                 break;
             }
+            case ACT_TOGGLE_SQUARE_ASPECT: {
+                cfg.vrSquareAspectRender = !cfg.vrSquareAspectRender;
+                if (cfg.vrSquareAspectRender) {
+                    cfg.nativeVrResolution = true;
+                    OpenXRManager::Get().ResetNativeResRuntimeOk();
+                }
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.vrSquareAspectRender
+                    ? (ru ? L"Формат рендера VR: Квадрат 1:1 (+FPS)" : L"VR Render Aspect: Native 1:1 (+FPS)")
+                    : (ru ? L"Формат рендера VR: 16:9 Классика" : L"VR Render Aspect: 16:9 Classic");
+                break;
+            }
+            case ACT_TOGGLE_REUSE_PSSM: {
+                cfg.reuseDualEyePssm = !cfg.reuseDualEyePssm;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.reuseDualEyePssm
+                    ? (ru ? L"Общие тени PSSM (2 гл.): ВКЛ" : L"Shared Dual-Eye PSSM: ON")
+                    : (ru ? L"Общие тени PSSM (2 гл.): ВЫКЛ" : L"Shared Dual-Eye PSSM: OFF");
+                break;
+            }
             case ACT_TOGGLE_HUD_LOCK: {
                 cfg.hudHeadLocked = !cfg.hudHeadLocked;
                 SaveVRConfigUnlocked(cfg);
@@ -1350,6 +1624,7 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
             case ACT_CAS_SHARPEN: {
                 cfg.casSharpening = std::clamp(std::roundf((cfg.casSharpening + param * 0.10f) * 100.0f) / 100.0f, 0.00f, 1.00f);
                 SaveVRConfigUnlocked(cfg);
+                TMVSBridge::MarkLookDirty();
                 break;
             }
             case ACT_UPSCALER_MODE: {
@@ -1399,10 +1674,13 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 cfg.enableHapticRaceCues = false;
                 cfg.enableRearviewMirror = false;
                 cfg.enableTabletopReplay = false;
+                cfg.rtxMode = VR_RTX_OFF;
+                cfg.rtxDebugView = 0;
                 if (GameHooks::IsInstalled()) {
                     GameHooks::ResetTabletopReplayState();
                 }
                 SaveVRConfigUnlocked(cfg);
+                TMVSBridge::UpdateRtxSettings(VRRtxSettings{});
                 savedNote = ru ? L"[EXP] настройки сброшены к безопасным" : L"All [EXP] settings reset to defaults";
                 break;
             }
@@ -2006,6 +2284,327 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 savedNote = ru ? L"Позиции и привязки HUD ShootMania сброшены" : L"Reset all 4 ShootMania HUD poses & anchors";
                 break;
             }
+            case ACT_TMVS_TOGGLE_ENABLED: {
+                cfg.tmvsEnabled = !cfg.tmvsEnabled;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::SetEnabled(cfg.tmvsEnabled);
+                savedNote = cfg.tmvsEnabled
+                    ? (ru ? L"Шейдеры TM-Vibrant-Shaders: ВКЛ" : L"TM-Vibrant-Shaders: ON")
+                    : (ru ? L"Шейдеры TM-Vibrant-Shaders: ВЫКЛ" : L"TM-Vibrant-Shaders: OFF");
+                break;
+            }
+            case ACT_TMVS_PRESET_STEP: {
+                TMVSBridge::StepPreset(param >= 0 ? 1 : -1);
+                TMVSUiSnapshot snap{};
+                TMVSBridge::GetUiSnapshot(snap);
+                std::wstring pn(snap.activePresetName, snap.activePresetName + strlen(snap.activePresetName));
+                wchar_t msg[128] = {};
+                swprintf_s(msg, ru ? L"Пресет TMVS: %ls" : L"TMVS Preset: %ls", pn.c_str());
+                savedNote = msg;
+                break;
+            }
+            case ACT_TMVS_INTENSITY_STEP: {
+                TMVSBridge::StepIntensity(param >= 0 ? 1 : -1);
+                break;
+            }
+            case ACT_TMVS_TOGGLE_AUTO_MOOD: {
+                TMVSBridge::ToggleAutoMood();
+                break;
+            }
+            case ACT_TMVS_TOGGLE_MAP_LOOKS: {
+                TMVSBridge::ToggleUseMapLooks();
+                break;
+            }
+            case ACT_TMVS_VR_QUALITY_STEP: {
+                cfg.tmvsVrQuality = ((cfg.tmvsVrQuality + (param >= 0 ? 1 : -1)) % 3 + 3) % 3;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::SetVrQuality(cfg.tmvsVrQuality);
+                break;
+            }
+            case ACT_TMVS_TOGGLE_AUTO_QUALITY: {
+                TMVSBridge::ToggleBoolSetting("AutoQuality");
+                break;
+            }
+            case ACT_TMVS_TARGET_FPS_STEP: {
+                static const float kFpsSteps[4] = { 60.0f, 72.0f, 90.0f, 120.0f };
+                TMVSUiSnapshot snap{};
+                TMVSBridge::GetUiSnapshot(snap);
+                int idx = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if (std::fabs(snap.targetFps - kFpsSteps[i]) < 4.0f) { idx = i; break; }
+                }
+                idx = ((idx + (param >= 0 ? 1 : -1)) % 4 + 4) % 4;
+                TMVSBridge::AdjustFloatSetting("TargetFPS", kFpsSteps[idx] - snap.targetFps, 30.0f, 240.0f);
+                break;
+            }
+            case ACT_TMVS_COPY_SHARE: {
+                wchar_t msg[160] = {};
+                TMVSBridge::CopyShareCode(msg, 160, ru);
+                savedNote = msg;
+                break;
+            }
+            case ACT_TMVS_PASTE_SHARE: {
+                wchar_t msg[160] = {};
+                TMVSBridge::PasteShareCode(msg, 160, ru);
+                savedNote = msg;
+                break;
+            }
+            case ACT_TMVS_RESET_PRESET: {
+                TMVSBridge::ResetCurrentPreset();
+                savedNote = ru ? L"Пресет TMVS сброшен к значениям по умолчанию" : L"TMVS preset reset to defaults";
+                break;
+            }
+            case ACT_TMVS_RESET_EXP: {
+                cfg.tmvsExpLensDrops = false;
+                cfg.tmvsExpRoadReflections = false;
+                cfg.tmvsExpVolumetricClouds = false;
+                cfg.tmvsExpMotionBlur = false;
+                cfg.tmvsExpDof = false;
+                cfg.tmvsExpLensFlare = false;
+                cfg.tmvsExpChromaticAberration = false;
+                cfg.tmvsExpVignetteGrain = false;
+                cfg.tmvsExpEngineTweaks = false;
+                cfg.tmvsExpDebugView = false;
+                cfg.rtxMode = VR_RTX_OFF;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::ResetExpDefaultsToSafe();
+                TMVSBridge::UpdateRtxSettings(VRRtxSettings{});
+                savedNote = ru ? L"Все [EXP] эффекты TMVS сброшены к безопасным" : L"All [EXP] TMVS effects reset to safe defaults";
+                break;
+            }
+            case ACT_TMVS_AO:            TMVSBridge::AdjustFloatSetting("AOStrength", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_SHADOWS:       TMVSBridge::AdjustFloatSetting("ShadowStrength", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_SOFT_SHADOWS:  TMVSBridge::AdjustOptionFloat("SoftShadows", param * 0.25f, 0.0f, 4.0f); break;
+            case ACT_TMVS_GI:            TMVSBridge::AdjustFloatSetting("GlobalIllumination", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_NEON_LIGHT:    TMVSBridge::AdjustFloatSetting("NeonLight", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_FLOODLIGHTS:   TMVSBridge::AdjustFloatSetting("Floodlights", param * 0.1f, 0.0f, 3.0f); break;
+            case ACT_TMVS_BLOOM:         TMVSBridge::AdjustFloatSetting("Bloom", param * 0.02f, 0.0f, 0.4f); break;
+            case ACT_TMVS_VOLUMETRIC:    TMVSBridge::AdjustFloatSetting("VolumetricLight", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_GOD_RAYS:      TMVSBridge::AdjustFloatSetting("GodRays", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_HEADLIGHTS:    TMVSBridge::AdjustFloatSetting("CarHeadlights", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_NEON_TRAIL:    TMVSBridge::AdjustFloatSetting("NeonTrail", param * 0.2f, 0.0f, 3.0f); break;
+            case ACT_TMVS_SKY_MODE:      TMVSBridge::StepIntSetting("SkyMode", param >= 0 ? 1 : -1, 0, 5, true); break;
+            case ACT_TMVS_GAME_NIGHT:    TMVSBridge::ToggleBoolSetting("GameNight"); break;
+            case ACT_TMVS_NIGHT_DEPTH:   TMVSBridge::AdjustFloatSetting("NightDepth", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_ENGINE_MOON:   TMVSBridge::StepIntSetting("EngineMoon", param >= 0 ? 1 : -1, 0, 2, true); break;
+            case ACT_TMVS_BH_MOON:       TMVSBridge::AdjustOptionFloat("BlackHoleMoon", param * 0.1f, 0.25f, 2.0f); break;
+            case ACT_TMVS_SKY_BRIGHT:    TMVSBridge::AdjustFloatSetting("SkyBrightness", param * 0.1f, 0.2f, 3.0f); break;
+            case ACT_TMVS_SKY_ROT:       TMVSBridge::AdjustFloatSetting("SkyRotation", param * 15.0f, 0.0f, 360.0f); break;
+            case ACT_TMVS_FOG:           TMVSBridge::AdjustFloatSetting("FogDensity", param * 0.1f, 0.0f, 6.0f); break;
+            case ACT_TMVS_RAIN:          TMVSBridge::AdjustFloatSetting("Rain", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_SNOW:          TMVSBridge::AdjustFloatSetting("Snow", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_SNOW_COVER:    TMVSBridge::AdjustFloatSetting("SnowCover", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_WETNESS:       TMVSBridge::AdjustFloatSetting("Wetness", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_LIGHTNING:     TMVSBridge::AdjustFloatSetting("Lightning", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_SPRAY:         TMVSBridge::AdjustFloatSetting("Spray", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_WEATHER_SOUND: TMVSBridge::AdjustFloatSetting("WeatherSound", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_WATER_CLARITY: TMVSBridge::AdjustFloatSetting("WaterClarity", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_WATER_LOOK:    TMVSBridge::StepIntSetting("WaterLook", param >= 0 ? 1 : -1, 0, 3, true); break;
+            case ACT_TMVS_EXPOSURE:      TMVSBridge::AdjustFloatSetting("Exposure", param * 0.1f, -2.0f, 2.0f); break;
+            case ACT_TMVS_CONTRAST:      TMVSBridge::AdjustFloatSetting("Contrast", param * 0.02f, 0.7f, 1.5f); break;
+            case ACT_TMVS_SATURATION:    TMVSBridge::AdjustFloatSetting("Saturation", param * 0.05f, 0.0f, 2.0f); break;
+            case ACT_TMVS_VIBRANCE:      TMVSBridge::AdjustFloatSetting("Vibrance", param * 0.05f, -0.5f, 1.0f); break;
+            case ACT_TMVS_TEMPERATURE:   TMVSBridge::AdjustFloatSetting("Temperature", param * 0.05f, -1.0f, 1.0f); break;
+            case ACT_TMVS_TONE_CURVE:    TMVSBridge::StepIntSetting("ToneCurve", param >= 0 ? 1 : -1, 0, 3, true); break;
+            case ACT_TMVS_AA: {
+                cfg.tmvsSmaaQuality = ((cfg.tmvsSmaaQuality + (param >= 0 ? 1 : -1)) % 4 + 4) % 4;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::SetSmaaQuality(cfg.tmvsSmaaQuality);
+                break;
+            }
+            case ACT_TMVS_SHARPEN:       TMVSBridge::AdjustFloatSetting("Sharpen", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_AUTO_SUPPRESS_SHARPEN: {
+                cfg.tmvsAutoSuppressSharpenWithCas = !cfg.tmvsAutoSuppressSharpenWithCas;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::SetAutoSuppressSharpen(cfg.tmvsAutoSuppressSharpenWithCas);
+                break;
+            }
+            case ACT_TMVS_HDR_STAGE:     TMVSBridge::ToggleOptionBool("HdrStage"); break;
+            case ACT_TMVS_ENGINE_LIGHTS: TMVSBridge::ToggleOptionBool("EngineLightDraws"); break;
+
+            case ACT_TMVS_EXP_LENS_DROPS:
+                cfg.tmvsExpLensDrops = !cfg.tmvsExpLensDrops;
+                SaveVRConfigUnlocked(cfg);
+                if (cfg.tmvsExpLensDrops) TMVSBridge::ToggleBoolSetting("LensDrops");
+                else { TMVSUiSnapshot sp{}; TMVSBridge::GetUiSnapshot(sp); if (sp.lensDrops) TMVSBridge::ToggleBoolSetting("LensDrops"); }
+                break;
+            case ACT_TMVS_EXP_ROAD_REFL:
+                cfg.tmvsExpRoadReflections = !cfg.tmvsExpRoadReflections;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::AdjustFloatSetting("Reflections", 0.0f, 0.0f, 2.0f); // mark look dirty
+                break;
+            case ACT_TMVS_EXP_PUDDLES:   TMVSBridge::AdjustFloatSetting("Puddles", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_EXP_REFL_STR:  TMVSBridge::AdjustFloatSetting("Reflections", param * 0.1f, 0.0f, 2.0f); break;
+            case ACT_TMVS_EXP_VOL_CLOUDS:
+                cfg.tmvsExpVolumetricClouds = !cfg.tmvsExpVolumetricClouds;
+                SaveVRConfigUnlocked(cfg);
+                if (cfg.tmvsExpVolumetricClouds) { TMVSUiSnapshot sp{}; TMVSBridge::GetUiSnapshot(sp); if (sp.volumetricClouds < 0.05f) TMVSBridge::AdjustFloatSetting("VolumetricClouds", 0.5f, 0.0f, 1.0f); }
+                else TMVSBridge::AdjustFloatSetting("VolumetricClouds", 0.0f, 0.0f, 1.0f);
+                break;
+            case ACT_TMVS_EXP_CLOUD_STR: TMVSBridge::AdjustFloatSetting("VolumetricClouds", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_EXP_MOTION_BLUR:
+                cfg.tmvsExpMotionBlur = !cfg.tmvsExpMotionBlur;
+                SaveVRConfigUnlocked(cfg);
+                if (cfg.tmvsExpMotionBlur) { TMVSUiSnapshot sp{}; TMVSBridge::GetUiSnapshot(sp); if (sp.motionBlur < 0.05f) TMVSBridge::AdjustFloatSetting("MotionBlur", 0.35f, 0.0f, 1.5f); }
+                else TMVSBridge::AdjustFloatSetting("MotionBlur", 0.0f, 0.0f, 1.5f);
+                break;
+            case ACT_TMVS_EXP_MB_STR:    TMVSBridge::AdjustFloatSetting("MotionBlur", param * 0.1f, 0.0f, 1.5f); break;
+            case ACT_TMVS_EXP_DOF:
+                cfg.tmvsExpDof = !cfg.tmvsExpDof;
+                SaveVRConfigUnlocked(cfg);
+                if (cfg.tmvsExpDof) { TMVSUiSnapshot sp{}; TMVSBridge::GetUiSnapshot(sp); if (sp.depthOfField < 0.05f) TMVSBridge::AdjustFloatSetting("DepthOfField", 0.3f, 0.0f, 1.0f); }
+                else TMVSBridge::AdjustFloatSetting("DepthOfField", 0.0f, 0.0f, 1.0f);
+                break;
+            case ACT_TMVS_EXP_DOF_STR:   TMVSBridge::AdjustFloatSetting("DepthOfField", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_EXP_LENS_FLARE:
+                cfg.tmvsExpLensFlare = !cfg.tmvsExpLensFlare;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::AdjustFloatSetting("LensFlare", 0.0f, 0.0f, 1.5f);
+                break;
+            case ACT_TMVS_EXP_FLARE_STR: TMVSBridge::AdjustFloatSetting("LensFlare", param * 0.1f, 0.0f, 1.5f); break;
+            case ACT_TMVS_EXP_CA:
+                cfg.tmvsExpChromaticAberration = !cfg.tmvsExpChromaticAberration;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::AdjustFloatSetting("ChromaticAberration", 0.0f, 0.0f, 1.0f);
+                break;
+            case ACT_TMVS_EXP_CA_STR:    TMVSBridge::AdjustFloatSetting("ChromaticAberration", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_EXP_VIG_GRAIN:
+                cfg.tmvsExpVignetteGrain = !cfg.tmvsExpVignetteGrain;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::AdjustFloatSetting("Vignette", 0.0f, 0.0f, 1.0f);
+                break;
+            case ACT_TMVS_EXP_VIG_STR:   TMVSBridge::AdjustFloatSetting("Vignette", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_EXP_GRAIN_STR: TMVSBridge::AdjustFloatSetting("FilmGrain", param * 0.01f, 0.0f, 0.15f); break;
+            case ACT_TMVS_EXP_TWEAKS:
+                cfg.tmvsExpEngineTweaks = !cfg.tmvsExpEngineTweaks;
+                SaveVRConfigUnlocked(cfg);
+                TMVSBridge::MarkLookDirty();
+                break;
+            case ACT_TMVS_EXP_VIEW_DIST:    TMVSBridge::StepIntSetting("ViewDistance", param >= 0 ? 1 : -1, 0, 4, true); break;
+            case ACT_TMVS_EXP_BLOCK_DETAIL: TMVSBridge::StepIntSetting("BlockDetail", param >= 0 ? 1 : -1, 0, 4, true); break;
+            case ACT_TMVS_EXP_DEBUG_TOGGLE:
+                cfg.tmvsExpDebugView = !cfg.tmvsExpDebugView;
+                SaveVRConfigUnlocked(cfg);
+                if (!cfg.tmvsExpDebugView) {
+                    TMVSBridge::StepIntSetting("DebugView", 0, 0, 0, false);
+                }
+                TMVSBridge::MarkLookDirty();
+                break;
+            case ACT_TMVS_EXP_DEBUG_VIEW:   TMVSBridge::StepIntSetting("DebugView", param >= 0 ? 1 : -1, 0, 7, true); break;
+            case ACT_RTX_SET_MODE:
+            case ACT_RTX_MODE:
+            case ACT_RTX_QUALITY:
+            case ACT_RTX_REFL_QUALITY:
+            case ACT_RTX_GI:
+            case ACT_RTX_REFL:
+            case ACT_RTX_SHADOW:
+            case ACT_RTX_RANGE:
+            case ACT_RTX_DEBUG_VIEW:
+            case ACT_RTX_SET_STYLE:
+            case ACT_RTX_CLEARCOAT:
+            case ACT_RTX_ROAD_SHEEN:
+            case ACT_RTX_WET_ASPHALT:
+            case ACT_RTX_LOCAL_SPEC:
+            case ACT_RTX_FOLIAGE_GLOW:
+            case ACT_RTX_ATMO_GLOW: {
+                if (action == ACT_RTX_SET_MODE) {
+                    cfg.rtxMode = std::clamp(param, 0, VR_RTX_COUNT - 1);
+                    VRRtxStatus rtxSt{};
+                    VRRtx::GetStatus(rtxSt);
+                    if (cfg.rtxMode == VR_RTX_OFF) {
+                        savedNote = ru ? L"Движок света: Стандарт TMVS (для любых GPU)"
+                                       : L"Lighting Engine: Standard TMVS (any GPU)";
+                    } else if (cfg.rtxMode == VR_RTX_VOXEL) {
+                        savedNote = ru ? L"Движок света: 3D Voxel GI (без RT-ядер; дубли TMVS отключены)"
+                                       : L"Lighting Engine: 3D Voxel GI (non-RT; dup TMVS muted)";
+                    } else if (rtxSt.dxrProbed && !rtxSt.dxrSupported) {
+                        savedNote = ru ? L"DXR 1.1 не поддерживается — авто-переключение на 3D Voxel GI"
+                                       : L"DXR 1.1 unavailable — auto-fallback to 3D Voxel GI";
+                    } else {
+                        savedNote = ru ? L"Движок света: Hardware RTX (DXR 1.1; дубли TMVS отключены)"
+                                       : L"Lighting Engine: Hardware RTX (DXR 1.1; dup TMVS muted)";
+                    }
+                } else if (action == ACT_RTX_MODE) {
+                    cfg.rtxMode = ((cfg.rtxMode + (param >= 0 ? 1 : -1)) % VR_RTX_COUNT + VR_RTX_COUNT) % VR_RTX_COUNT;
+                } else if (action == ACT_RTX_QUALITY) {
+                    cfg.rtxQuality = ((cfg.rtxQuality + (param >= 0 ? 1 : -1)) % 3 + 3) % 3;
+                } else if (action == ACT_RTX_REFL_QUALITY) {
+                    cfg.rtxReflectQuality = ((cfg.rtxReflectQuality + (param >= 0 ? 1 : -1)) % 3 + 3) % 3;
+                    if (cfg.rtxReflectQuality == 0) {
+                        savedNote = ru ? L"Отражения: Низкое (баз. 640-960p, макс. FPS)"
+                                       : L"Reflections: Low (base 640-960p, max FPS)";
+                    } else if (cfg.rtxReflectQuality == 1) {
+                        savedNote = ru ? L"Отражения: Среднее (до 1280p, баланс)"
+                                       : L"Reflections: Medium (up to 1280p, balanced)";
+                    } else {
+                        savedNote = ru ? L"Отражения: Высокое (до 1920p натив, чёткое зеркало)"
+                                       : L"Reflections: High (up to 1920p native, sharp mirror)";
+                    }
+                } else if (action == ACT_RTX_GI) {
+                    cfg.rtxGiStrength = std::clamp(std::roundf((cfg.rtxGiStrength + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 2.0f);
+                } else if (action == ACT_RTX_REFL) {
+                    cfg.rtxReflectStrength = std::clamp(std::roundf((cfg.rtxReflectStrength + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 2.0f);
+                } else if (action == ACT_RTX_SHADOW) {
+                    cfg.rtxShadowStrength = std::clamp(std::roundf((cfg.rtxShadowStrength + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                } else if (action == ACT_RTX_RANGE) {
+                    cfg.rtxMaxRange = std::clamp(std::roundf((cfg.rtxMaxRange + param * 8.0f)), 24.0f, 128.0f);
+                } else if (action == ACT_RTX_DEBUG_VIEW) {
+                    cfg.rtxDebugView = ((cfg.rtxDebugView + (param >= 0 ? 1 : -1)) % 6 + 6) % 6;
+                } else if (action == ACT_RTX_SET_STYLE) {
+                    const int st = std::clamp(param, 0, static_cast<int>(VR_RTX_STYLE_CINEMATIC));
+                    ApplyRtxStylePresetToConfigUnlocked(cfg, st);
+                    TMVSBridge::ApplyVisualStyleTmvsPairing(st);
+                    if (st == VR_RTX_STYLE_CLASSIC) {
+                        savedNote = ru ? L"Стиль: Классика (исходный RTX/Voxel, TMVS кривая)"
+                                       : L"Style: Classic (baseline RTX/Voxel, TMVS curve)";
+                    } else if (st == VR_RTX_STYLE_PHOTOREAL) {
+                        savedNote = ru ? L"Стиль: Фотореализм (лак, микро-блеск, листва, AgX)"
+                                       : L"Style: Photoreal (clearcoat, road sheen, foliage SSS, AgX)";
+                    } else {
+                        savedNote = ru ? L"Стиль: Кино / Неон (мокрый асфальт, лужи, блики, AgX)"
+                                       : L"Style: Cinematic / Neon (wet puddles, neon GGX, AgX)";
+                    }
+                } else if (action == ACT_RTX_CLEARCOAT) {
+                    cfg.rtxClearcoat = std::clamp(std::roundf((cfg.rtxClearcoat + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_ROAD_SHEEN) {
+                    cfg.rtxRoadSheen = std::clamp(std::roundf((cfg.rtxRoadSheen + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_WET_ASPHALT) {
+                    cfg.rtxWetAsphalt = std::clamp(std::roundf((cfg.rtxWetAsphalt + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_LOCAL_SPEC) {
+                    cfg.rtxLocalSpec = std::clamp(std::roundf((cfg.rtxLocalSpec + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 2.0f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_FOLIAGE_GLOW) {
+                    cfg.rtxFoliageGlow = std::clamp(std::roundf((cfg.rtxFoliageGlow + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_ATMO_GLOW) {
+                    cfg.rtxAtmoGlow = std::clamp(std::roundf((cfg.rtxAtmoGlow + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
+                    cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                }
+                if (action != ACT_RTX_DEBUG_VIEW) {
+                    SaveVRConfigUnlocked(cfg);
+                }
+                VRRtxSettings rs{};
+                rs.mode = cfg.rtxMode;
+                rs.quality = cfg.rtxQuality;
+                rs.reflectQuality = cfg.rtxReflectQuality;
+                rs.giStrength = cfg.rtxGiStrength;
+                rs.reflectStrength = cfg.rtxReflectStrength;
+                rs.shadowStrength = cfg.rtxShadowStrength;
+                rs.maxRange = cfg.rtxMaxRange;
+                rs.debugView = cfg.rtxDebugView;
+                rs.stylePreset = cfg.rtxStylePreset;
+                rs.clearcoat = cfg.rtxClearcoat;
+                rs.roadSheen = cfg.rtxRoadSheen;
+                rs.wetAsphalt = cfg.rtxWetAsphalt;
+                rs.localSpec = cfg.rtxLocalSpec;
+                rs.foliageGlow = cfg.rtxFoliageGlow;
+                rs.atmoGlow = cfg.rtxAtmoGlow;
+                TMVSBridge::UpdateRtxSettings(rs);
+                break;
+            }
             default:
                 break;
         }
@@ -2362,6 +2961,9 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
     static const UiTip kTipSideDisp{ L"Общие: Графика и VR", L"General: Display & VR",
         L"Режим VR/кинотеатр, Dual-Eye/AER, разрешение шлема, зеркало на экран, FSR/NIS и масштаб.",
         L"6DoF/Quad, Dual-Eye/AER stereo, HMD resolution, Desktop Mirror, upscaling & world scale." };
+    static const UiTip kTipSideShaders{ L"Общие: Шейдеры (TM-Vibrant-Shaders)", L"General: Shaders (TMVS)",
+        L"Встроенное ядро TM-Vibrant-Shaders: пресеты, свет, небеса, погода со звуком и [EXP] рискованные эффекты для VR.",
+        L"Built-in TM-Vibrant-Shaders core: presets, lighting, custom skies, weather audio & [EXP] VR-risky effects." };
     static const UiTip kTipSideEdit{ L"Общие: Редакторы карт и авто", L"General: Map & Car Editors",
         L"Режим VR для редактора трасс и покраски машин, масштаб карты и подсказки кнопок.",
         L"VR UI mode for Map Editor & Car Painter, map scale and controller cheat-sheet overlay." };
@@ -2388,10 +2990,11 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
     addSidebarItem(sy, 30, PAGE_SM_BINDS,   L"Боевые кнопки",   L"Combat Binds",    &kTipSideSmBnd); sy += 39;
 
     addSidebarHeader(sy, L"ОБЩИЕ", L"GENERAL", false); sy += 21;
-    addSidebarItem(sy, 30, PAGE_GEN_DISPLAY,     L"Графика и VR", L"Display & VR",  &kTipSideDisp); sy += 33;
-    addSidebarItem(sy, 30, PAGE_GEN_EDITORS,     L"Редакторы",    L"Editors",       &kTipSideEdit); sy += 33;
-    addSidebarItem(sy, 30, PAGE_GEN_CONTROLLERS, L"Контроллеры",  L"Controllers",   &kTipSideCtrl); sy += 33;
-    addSidebarItem(sy, 30, PAGE_GEN_KEYBINDS,    L"Клавиши",      L"Keybinds",      &kTipSideKeys);
+    addSidebarItem(sy, 28, PAGE_GEN_DISPLAY,     L"Графика и VR",     L"Display & VR",    &kTipSideDisp); sy += 31;
+    addSidebarItem(sy, 28, PAGE_GEN_SHADERS,     L"Шейдеры (TMVS)",   L"Shaders (TMVS)",  &kTipSideShaders); sy += 31;
+    addSidebarItem(sy, 28, PAGE_GEN_EDITORS,     L"Редакторы",        L"Editors",         &kTipSideEdit); sy += 31;
+    addSidebarItem(sy, 28, PAGE_GEN_CONTROLLERS, L"Контроллеры",      L"Controllers",     &kTipSideCtrl); sy += 31;
+    addSidebarItem(sy, 28, PAGE_GEN_KEYBINDS,    L"Клавиши",          L"Keybinds",        &kTipSideKeys);
 
     // Bottom sidebar mode status box (y=600..674)
     DrawBox(m_dibDC, { 24, 600, 236, 674 }, RGB(19, 28, 42), RGB(40, 62, 92), 8);
@@ -2458,6 +3061,11 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             pageTitle = ru ? L"Общие — Графика, стерео и разрешение" : L"General — Display, Stereo & Resolution";
             pageDesc  = ru ? L"Настройки OpenXR, Dual-Eye/AER, разрешение шлема, зеркало на монитор и [EXP] апскейлеры (TM и SM)."
                            : L"OpenXR stereo, Dual-Eye/AER, native HMD resolution, desktop mirror and [EXP] upscaling for both games.";
+            break;
+        case PAGE_GEN_SHADERS:
+            pageTitle = ru ? L"Общие — Шейдеры TMVS, Voxel GI и RTX" : L"General — TMVS Shaders, Voxel GI & RTX";
+            pageDesc  = ru ? L"Единый выбор движка света (Стандарт / 3D Voxel GI без RT / Hardware RTX) без конфликтов и лишней нагрузки."
+                           : L"Unified Lighting Engine (Standard / 3D Voxel GI non-RT / Hardware RTX) with auto conflict-muting.";
             break;
         case PAGE_GEN_EDITORS:
             pageTitle = ru ? L"Общие — Редактор карт и покраска авто" : L"General — Map Editor & Car Painter";
@@ -2735,7 +3343,22 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 addStepper(rL, 124, ACT_MIRROR_MODE, GetMirrorModeLoc(cfg.desktopMirrorMode, ru), &kTipMirrorMode, -1, 1, true, 34);
                 RECT rR = addRowBox(y, rowH, ru ? L"Монитор FPS / CPU / GPU" : L"Perf Monitor (FPS/ms)", 110, &kTipPerfStats, RGB(234, 242, 250), false, 1);
                 addToggleBtn(rR, ACT_TOGGLE_PERF_STATS, 0, cfg.showPerfStats, &kTipPerfStats);
-                y += dy + 4;
+                y += dy;
+            }
+            {
+                TMVSUiSnapshot tmSnap{};
+                TMVSBridge::GetUiSnapshot(tmSnap);
+                std::wstring pn(tmSnap.activePresetName, tmSnap.activePresetName + strlen(tmSnap.activePresetName));
+                RECT rL = addRowBox(y, rowH, ru ? L"Шейдеры TMVS" : L"TMVS Shaders", 110, &kTipSideShaders, RGB(234, 242, 250), false, 0);
+                addToggleBtn(rL, ACT_TMVS_TOGGLE_ENABLED, 0, cfg.tmvsEnabled, &kTipSideShaders);
+                RECT rR = addRowBox(y, rowH, ru ? L"Пресет TMVS" : L"TMVS Preset", 242, &kTipSideShaders, RGB(234, 242, 250), false, 1);
+                addStepper(rR, 146, ACT_TMVS_PRESET_STEP, pn.c_str(), &kTipSideShaders, -1, 1, true, 34);
+                y += dy;
+                addBtnStyled({ 268, y, 1152, y + 34 }, ACT_SET_PAGE, PAGE_GEN_SHADERS,
+                             ru ? L"Открыть все настройки шейдеров TM-Vibrant-Shaders (свет, небеса, погода, [EXP]) ->"
+                                : L"Open Full TM-Vibrant-Shaders Controls (Lighting, Skies, Weather, [EXP]) ->",
+                             false, BTN_ACCENT, &kTipSideShaders);
+                y += 42;
             }
         }
         addUnlockAllBanner(y,
@@ -3454,6 +4077,31 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             y += dy;
         }
         {
+            static const UiTip kTipSquareAspect{ L"Квадратный рендер 1:1 под линзы VR", L"Native 1:1 Eye-Aspect VR Render",
+                L"Рендерит под нативное соотношение экрана шлема (например, 2112x2112 вместо 3840x2160 16:9): ~43% меньше пикселей и выше резкость по вертикали.",
+                L"Matches headset per-eye aspect ratio (e.g. 2112x2112 instead of 3840x2160 16:9): ~43% fewer shaded pixels with sharper vertical clarity." };
+            static const UiTip kTipReusePssm{ L"Общие тени PSSM для обоих глаз", L"Shared Dual-Eye PSSM Shadows",
+                L"Использует нативную ветку движка Nadeo: каскады теней солнца рисуются 1 раз на оба глаза (огромный прирост FPS, без смещения теней).",
+                L"Uses Nadeo's native stereo branch: renders sun PSSM shadow cascades once for both eyes (huge FPS gain, zero offset)." };
+            uint32_t dw = 0, dh = 0;
+            wchar_t aspectLbl[64] = {};
+            if (cfg.vrSquareAspectRender) {
+                if (isVr && OpenXRManager::Get().GetDesiredRenderSize(dw, dh)) {
+                    swprintf_s(aspectLbl, ru ? L"1:1 (%ux%u)" : L"1:1 (%ux%u)", dw, dh);
+                } else {
+                    wcscpy_s(aspectLbl, ru ? L"1:1 (+FPS)" : L"1:1 (+FPS)");
+                }
+            } else {
+                wcscpy_s(aspectLbl, ru ? L"16:9 Классика" : L"16:9 Classic");
+            }
+            RECT rL = addRowBox(y, rowH, ru ? L"Формат рендера VR" : L"VR Render Aspect", 174, &kTipSquareAspect, RGB(234, 242, 250), false, 0);
+            addBtnStyled({ rL.right - 166, rL.top + 4, rL.right - 8, rL.bottom - 4 }, ACT_TOGGLE_SQUARE_ASPECT, 0,
+                         aspectLbl, cfg.vrSquareAspectRender, BTN_TOGGLE, &kTipSquareAspect);
+            RECT rR = addRowBox(y, rowH, ru ? L"Общие тени PSSM (2 гл.)" : L"Shared Dual-Eye PSSM", 110, &kTipReusePssm, RGB(234, 242, 250), false, 1);
+            addToggleBtn(rR, ACT_TOGGLE_REUSE_PSSM, 0, cfg.reuseDualEyePssm, &kTipReusePssm);
+            y += dy;
+        }
+        {
             RECT rL = addRowBox(y, rowH, ru ? L"Отключить VSync игры" : L"Disable Game VSync", 110, &kTipVsync, RGB(234, 242, 250), false, 0);
             addToggleBtn(rL, ACT_TOGGLE_VSYNC, 0, cfg.disableVsync, &kTipVsync);
             RECT rR = addRowBox(y, rowH, ru ? L"Монитор FPS / CPU / GPU" : L"Perf Monitor (FPS/ms)", 110, &kTipPerfStats, RGB(234, 242, 250), false, 1);
@@ -3552,6 +4200,676 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 L"Настройки 2D-HUD и [EXP] (FSR 1.0, NIS, FOV-кроп, OpenXR Depth, Масштаб) скрыты в базовом режиме.",
                 L"2D HUD anchor & [EXP] optics (FSR 1.0, NIS, FOV crop, OpenXR Depth, World Scale) are in 'All' mode.",
                 &kTipSimpleMode);
+        }
+        trackBottom(y);
+    } else if (curPage == PAGE_GEN_SHADERS) {
+        TMVSUiSnapshot tm{};
+        TMVSBridge::GetUiSnapshot(tm);
+        VRRtxStatus rtxSt{};
+        VRRtx::GetStatus(rtxSt);
+        const int rowH = 38, dy = 43;
+        const int subTab = std::clamp(m_shaderSubTab, 0, 3);
+        const bool rtxModeOn = (cfg.rtxMode != VR_RTX_OFF);
+        std::wstring presetW(tm.activePresetName, tm.activePresetName + strlen(tm.activePresetName));
+        std::wstring moodW(tm.detectedMoodName, tm.detectedMoodName + strlen(tm.detectedMoodName));
+        std::wstring gpuW(rtxSt.gpuName, rtxSt.gpuName + strlen(rtxSt.gpuName));
+        std::wstring rtxStW(rtxSt.statusText, rtxSt.statusText + strlen(rtxSt.statusText));
+
+        static const UiTip kTipTmvsEn{ L"Шейдеры TM-Vibrant-Shaders", L"Enable TM-Vibrant-Shaders",
+            L"Включает или полностью отключает встроенный рендер TMVS (свет, тени, небеса, погода, вода, цвет и звук).",
+            L"Enables or bypasses the embedded TMVS ManiaPlanet D3D11 core (lighting, skies, weather, water, grading & audio)." };
+        static const UiTip kTipTmvsQual{ L"Качество TMVS в VR", L"TMVS VR Quality Profile",
+            L"Баланс VR ограничивает тяжёлые выборки AO/теней для плавных 72–90 FPS; Быстрое VR снижает GI и объёмный свет.",
+            L"Balanced VR caps AO/shadow sample counts for smooth 72–90 FPS; Fast VR further reduces GI & volumetric cost." };
+        static const UiTip kTipTmvsShare{ L"Коды пресетов TMVS1", L"TMVS1 Share Codes",
+            L"Полная совместимость с текстовыми кодами пресетов оригинального TM-Vibrant-Shaders (через буфер обмена).",
+            L"Fully compatible with TM-Vibrant-Shaders single-line TMVS1:... preset share codes via clipboard." };
+        static const UiTip kTipTmvsExpWarn{ L"[EXP] Рискованный эффект для VR", L"[EXP] VR-Risky Effect",
+            L"Выключено по умолчанию. Может вызывать двоение, укачивание, артефакты стерео или падение FPS в VR.",
+            L"OFF by default. May cause stereo mismatch, motion sickness, visual artifacts or heavy GPU load in VR." };
+        static const UiTip kTipTmvsDrops{ L"[EXP] Капли дождя/снега на линзе", L"[EXP] Lens Rain/Snow Drops",
+            L"2D-эффект прилипает прямо к экранам глаз в VR — включайте только на свой страх и риск.",
+            L"2D screen-space drops stick directly to both eye lenses in VR — enable at your own risk." };
+        static const UiTip kTipTmvsSsr{ L"[EXP] Экранные отражения (SSR)", L"[EXP] Screen-Space Reflections (SSR)",
+            L"Экранные отражения считаются отдельно на каждый глаз — возможны отличия на краях. Авто-отключается при Voxel GI / RTX.",
+            L"Per-eye screen-space reflections — edges can differ in stereo. Automatically disabled when Voxel GI / RTX is active." };
+        static const UiTip kTipTmvsTweaks{ L"[EXP] Твики памяти движка", L"[EXP] Engine Memory Tweaks",
+            L"Меняет дальность отсечения и дистанцию LOD блоков в памяти ManiaPlanet. По умолчанию выключено.",
+            L"Patches ZClip view distance & block LOD scale in ManiaPlanet memory. Completely untouched when OFF." };
+        static const UiTip kTipRtxMode{ L"Единый движок освещения", L"Unified Lighting Engine",
+            L"Стандарт (TMVS) работает на любой GPU. 3D Voxel GI работает без RT-ядер. Hardware RTX использует RT-ядра DXR 1.1 с авто-откатом на Voxel GI.",
+            L"Standard (TMVS) runs on any GPU. 3D Voxel GI runs without RT cores. Hardware RTX uses DXR 1.1 RT Cores with auto-fallback to Voxel GI." };
+        static const UiTip kTipAutoCas{ L"Объединённая резкость с VR CAS", L"Unified Sharpen with VR CAS",
+            L"Автоматически выключает дублирующую резкость TMVS, если включён AMD CAS / FSR / NIS в VR (убирает ореолы и экономит GPU).",
+            L"Automatically mutes duplicate TMVS sharpening when VR AMD CAS / FSR / NIS sharpening is active (cleaner image & faster GPU)." };
+        static const UiTip kTipRtxView{ L"Режим просмотра RTX (не сохраняется)", L"RTX Preview View (session-only)",
+            L"Финал | Сплит A|B (слева Выкл, справа RTX) | RT Отраж. | RT Свет GI | RT Тени/AO | G-Buf Z+N (нормали/глубина).",
+            L"Final | Split A|B (left Off, right RTX) | RT Refl | RT GI | RT Shadow/AO | G-Buf Z+N (normals/depth)." };
+        static const UiTip kTipRtxReflQual{ L"Качество отражений (разрешение и чёткость)", L"Reflection Quality (Resolution & Sharpness)",
+            L"Низкое: 640-960p (макс. FPS). Среднее: до 1280p. Высокое: до 1920p натив без размытия зеркального лака. Работает в DXR и Voxel GI.",
+            L"Low: 640-960p (max FPS). Medium: up to 1280p. High: up to 1920p native with razor-sharp clearcoat. Works in both DXR & Voxel GI." };
+        static const UiTip kTipRtxStyle{ L"Визуальный стиль RTX / Voxel GI", L"RTX / Voxel GI Visual Style",
+            L"Классика: исходный вид. Фотореализм: лак кузова, микро-блеск дорог, подсветка листвы и AgX. Кино/Неон: мокрый асфальт с лужами, яркие блики ламп/неона и AgX.",
+            L"Classic: baseline look. Photoreal: clearcoat paint, dry road sheen, foliage SSS & AgX. Cinematic/Neon: damp asphalt puddles, bold lamp/neon GGX streaks & AgX." };
+
+        // Top 4 Sub-Tab Pill Bar (x=268..1150, 4 x 216px, gap 6px)
+        {
+            const wchar_t* tabLabels[4] = {
+                ru ? L"Обзор и движок" : L"Overview & Engine",
+                ru ? L"Свет и RTX" : L"Lighting & RTX",
+                ru ? L"Небо, погода и вода" : L"Sky, Weather & Water",
+                ru ? L"Цвет и [EXP]" : L"Color & [EXP]"
+            };
+            for (int i = 0; i < 4; ++i) {
+                const int tx = 268 + i * 222;
+                addBtnStyled({ tx, y, tx + 216, y + 34 }, ACT_SHADERS_SUBTAB, i,
+                             tabLabels[i], subTab == i,
+                             (i == 3 && subTab == i) ? BTN_AMBER : (subTab == i ? BTN_ACCENT : BTN_DEFAULT));
+            }
+            y += 42;
+        }
+
+        if (subTab == 0) {
+            // SUB-TAB 0: OVERVIEW & ENGINE
+            addSection(y, L"СТАТУС ШЕЙДЕРОВ (TMVS)", L"SHADERS STATUS (TMVS)");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Шейдеры TM-Vibrant-Shaders" : L"TM-Vibrant-Shaders", 122, &kTipTmvsEn, RGB(234, 242, 250), false, 0);
+                addBtnStyled({ rL.right - 114, rL.top + 4, rL.right - 8, rL.bottom - 4 }, ACT_TMVS_TOGGLE_ENABLED, 0,
+                             cfg.tmvsEnabled ? (ru ? L"ВКЛ" : L"ON") : (ru ? L"ВЫКЛ" : L"OFF"),
+                             cfg.tmvsEnabled, BTN_TOGGLE, &kTipTmvsEn);
+
+                wchar_t statBuf[128] = {};
+                if (!cfg.tmvsEnabled) {
+                    wcscpy_s(statBuf, ru ? L"Отключено" : L"Disabled");
+                } else if (tm.effectsRan) {
+                    if (tm.gpuMsEye1 > 0.01f) {
+                        swprintf_s(statBuf, L"HDR+Cam+Z | GPU %.1f/%.1f ms", tm.gpuMsEye0, tm.gpuMsEye1);
+                    } else {
+                        swprintf_s(statBuf, L"HDR+Cam+Z | GPU %.1f ms", tm.gpuMsEye0);
+                    }
+                } else if (tm.hdrStageRan) {
+                    wcscpy_s(statBuf, ru ? L"HDR активен (без сцены)" : L"HDR active (no scene)");
+                } else {
+                    wcscpy_s(statBuf, ru ? L"Ожидание 3D-сцены..." : L"Waiting for 3D scene...");
+                }
+                COLORREF sFill = tm.effectsRan ? RGB(17, 58, 48) : RGB(36, 40, 52);
+                COLORREF sBdr  = tm.effectsRan ? RGB(54, 198, 152) : RGB(78, 96, 122);
+                COLORREF sTxt  = tm.effectsRan ? RGB(150, 252, 210) : RGB(196, 210, 228);
+                DrawBox(m_dibDC, { 717, y, 1152, y + rowH }, sFill, sBdr, 8);
+                DrawStr(m_dibDC, m_fontSmall, { 725, y, 1144, y + rowH }, statBuf, sTxt, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += dy;
+            }
+            if (cfg.tmvsEnabled && (tm.topPassesSummary[0] != '\0' || tm.autoQualSummary[0] != '\0')) {
+                std::wstring profLine = L"Top GPU: ";
+                if (tm.topPassesSummary[0] != '\0') {
+                    profLine += std::wstring(tm.topPassesSummary, tm.topPassesSummary + strlen(tm.topPassesSummary));
+                } else {
+                    profLine += ru ? L"измерение..." : L"measuring...";
+                }
+                if (tm.autoQualSummary[0] != '\0') {
+                    profLine += L"  |  AQ: ";
+                    profLine += std::wstring(tm.autoQualSummary, tm.autoQualSummary + strlen(tm.autoQualSummary));
+                }
+                DrawBox(m_dibDC, { 268, y, 1152, y + 28 }, RGB(18, 28, 42), RGB(56, 86, 122), 6);
+                DrawStr(m_dibDC, m_fontSmall, { 278, y, 1142, y + 28 }, profLine.c_str(), RGB(164, 212, 255), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += 34;
+            }
+
+            // Unified 3-Mode Mutually-Exclusive Lighting Engine Selector
+            addSection(y, L"ДВИЖОК ОСВЕЩЕНИЯ И ТРАССИРОВКИ", L"LIGHTING ENGINE & RAY TRACING");
+            {
+                const bool noRt = (rtxSt.dxrProbed && !rtxSt.dxrSupported);
+                const wchar_t* engLabels[3] = {
+                    ru ? L"Стандарт (TMVS)" : L"Standard (TMVS)",
+                    ru ? L"3D Voxel GI (без RT)" : L"3D Voxel GI (Any GPU)",
+                    noRt ? (ru ? L"Hardware RTX (нет RT)" : L"Hardware RTX (No RT)")
+                         : (ru ? L"Hardware RTX (DXR)" : L"Hardware RTX (DXR)")
+                };
+                for (int i = 0; i < 3; ++i) {
+                    const int ex = 268 + i * 297;
+                    const bool active = (cfg.rtxMode == i);
+                    BtnStyle st = BTN_DEFAULT;
+                    if (i == 2 && noRt) st = BTN_AMBER;
+                    else if (active) st = (i == 0) ? BTN_TOGGLE : BTN_ACCENT;
+                    addBtnStyled({ ex, y, ex + 290, y + 40 }, ACT_RTX_SET_MODE, i,
+                                 engLabels[i], active, st, &kTipRtxMode);
+                }
+                y += 46;
+
+                wchar_t line1[192] = {};
+                wchar_t line2[192] = {};
+                const wchar_t* gpuDisp = gpuW.empty() ? (ru ? L"определение..." : L"detecting...") : gpuW.c_str();
+                if (!rtxSt.dxrProbed) {
+                    swprintf_s(line1, ru ? L"GPU: %ls  |  Проверка DXR 1.1... (Стандарт TMVS и Voxel GI доступны на любой GPU)"
+                                         : L"GPU: %ls  |  Probing DXR 1.1... (Standard TMVS & Voxel GI work on any GPU)", gpuDisp);
+                } else if (rtxSt.dxrSupported) {
+                    swprintf_s(line1, ru ? L"GPU: %ls  |  DXR 1.1 RT-ядра поддерживаются"
+                                         : L"GPU: %ls  |  DXR 1.1 RT Cores supported", gpuDisp);
+                } else {
+                    swprintf_s(line1, ru ? L"GPU: %ls  |  RT-ядер нет — используйте Стандарт TMVS или 3D Voxel GI"
+                                         : L"GPU: %ls  |  No RT cores — use Standard TMVS or 3D Voxel GI", gpuDisp);
+                }
+
+                if (cfg.rtxMode == VR_RTX_OFF) {
+                    wcscpy_s(line2, ru ? L"Стандартный режим TMVS: экранные AO/GI/Неон включены, 0% нагрузки RTX."
+                                       : L"Standard TMVS: screen-space AO/GI/Neon active, zero RTX overhead.");
+                } else {
+                    const wchar_t* stDisp = rtxStW.empty() ? (ru ? L"ожидание сцены..." : L"waiting for scene...") : rtxStW.c_str();
+                    swprintf_s(line2, ru ? L"Статус: %ls  |  Дубли TMVS (AO/GI/Неон/SSR) авто-отключены (+FPS, без конфликтов)"
+                                         : L"Status: %ls  |  Dup TMVS passes (AO/GI/Neon/SSR) auto-muted (+FPS, zero conflicts)", stDisp);
+                }
+                COLORREF bFill = (rtxModeOn && rtxSt.activeMode == VR_RTX_DXR) ? RGB(17, 50, 44)
+                    : (rtxModeOn ? RGB(20, 40, 62) : RGB(18, 28, 42));
+                COLORREF bBdr  = (rtxModeOn && rtxSt.activeMode == VR_RTX_DXR) ? RGB(54, 198, 152)
+                    : (rtxModeOn ? RGB(82, 168, 255) : RGB(56, 86, 122));
+                COLORREF bCol1 = (rtxSt.dxrProbed && !rtxSt.dxrSupported && cfg.rtxMode == VR_RTX_DXR)
+                    ? RGB(255, 224, 152) : RGB(180, 232, 255);
+                addInfoBanner(y, 48, bFill, bBdr, line1, bCol1, line2,
+                              rtxModeOn ? RGB(150, 252, 210) : RGB(164, 212, 255));
+
+                if (rtxModeOn && !tm.hdrStage) {
+                    RECT rWarn = addRowBox(y, rowH,
+                        ru ? L"Для работы Voxel GI / RTX требуется HDR-этап (сейчас ВЫКЛ)!"
+                           : L"Voxel GI / RTX requires HDR Stage (currently OFF)!",
+                        166, &kTipRtxMode, RGB(255, 224, 152), true);
+                    addBtnStyled({ rWarn.right - 158, rWarn.top + 4, rWarn.right - 8, rWarn.bottom - 4 },
+                                 ACT_TMVS_HDR_STAGE, 0,
+                                 ru ? L"Включить HDR" : L"Enable HDR", true, BTN_AMBER, &kTipRtxMode);
+                    y += dy;
+                }
+                if (rtxModeOn) {
+                    addSection(y,
+                        cfg.rtxStylePreset == VR_RTX_STYLE_CUSTOM ? L"ВИЗУАЛЬНЫЙ СТИЛЬ (СВОЙ)" : L"ВИЗУАЛЬНЫЙ СТИЛЬ",
+                        cfg.rtxStylePreset == VR_RTX_STYLE_CUSTOM ? L"VISUAL STYLE (CUSTOM)" : L"VISUAL STYLE");
+                    const wchar_t* stLabels[3] = {
+                        ru ? L"Классика" : L"Classic",
+                        ru ? L"Фотореализм (AgX)" : L"Photoreal (AgX)",
+                        ru ? L"Кино / Неон (AgX)" : L"Cinematic / Neon"
+                    };
+                    for (int i = 0; i < 3; ++i) {
+                        const int sx = 268 + i * 297;
+                        const bool active = (cfg.rtxStylePreset == i);
+                        BtnStyle st = active ? (i == 2 ? BTN_AMBER : BTN_ACCENT) : BTN_DEFAULT;
+                        addBtnStyled({ sx, y, sx + 290, y + 36 }, ACT_RTX_SET_STYLE, i,
+                                     stLabels[i], active, st, &kTipRtxStyle);
+                    }
+                    y += 44;
+                }
+            }
+
+            addSection(y, L"ПРЕСЕТЫ И ПРОИЗВОДИТЕЛЬНОСТЬ", L"PRESETS & PERFORMANCE");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Пресет (15+)" : L"Preset (15+)", 260, &kTipTmvsEn, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 164, ACT_TMVS_PRESET_STEP, presetW.c_str(), &kTipTmvsEn, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Интенсивность" : L"Intensity", 210, nullptr, RGB(234, 242, 250), false, 1);
+                addStepper(rR, 114, ACT_TMVS_INTENSITY_STEP, GetTmvsIntensityLoc(tm.intensity, ru), nullptr, -1, 1, true, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Качество VR" : L"VR Quality", 230, &kTipTmvsQual, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 134, ACT_TMVS_VR_QUALITY_STEP, GetTmvsVrQualityLoc(cfg.tmvsVrQuality, ru), &kTipTmvsQual, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Авто-качество" : L"AutoQuality", 110, &kTipTmvsQual, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_TMVS_TOGGLE_AUTO_QUALITY, 0, tm.autoQuality, &kTipTmvsQual);
+                y += dy;
+            }
+            {
+                swprintf_s(buf, L"%.0f FPS", tm.targetFps);
+                RECT rL = addRowBox(y, rowH, ru ? L"Целевой FPS" : L"Target FPS", 186, &kTipTmvsQual, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 90, ACT_TMVS_TARGET_FPS_STEP, buf, &kTipTmvsQual, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Сглаживание SMAA" : L"SMAA Anti-Aliasing", 206, nullptr, RGB(234, 242, 250), false, 1);
+                addStepper(rR, 110, ACT_TMVS_AA, GetTmvsSmaaLoc(cfg.tmvsSmaaQuality, ru), nullptr, -1, 1, true, 34);
+                y += dy;
+            }
+            if (!simple) {
+                {
+                    swprintf_s(buf, ru ? L"Авто по погоде/суткам (%ls)" : L"Auto Map Mood (%ls)", moodW.c_str());
+                    RECT rL = addRowBox(y, rowH, buf, 110, nullptr, RGB(234, 242, 250), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_TOGGLE_AUTO_MOOD, 0, tm.autoMood, nullptr);
+                    RECT rR = addRowBox(y, rowH, tm.mapLookActive
+                        ? (ru ? L"Шейдеры карт [TMVS] (активны)" : L"Author Map Looks (active)")
+                        : (ru ? L"Шейдеры авторов карт [TMVS]" : L"Author Map Looks [TMVS]"), 110, nullptr, RGB(234, 242, 250), false, 1);
+                    addToggleBtn(rR, ACT_TMVS_TOGGLE_MAP_LOOKS, 0, tm.useMapLooks, nullptr);
+                    y += dy;
+                }
+                {
+                    addBtnStyled({ 268, y, 558, y + rowH }, ACT_TMVS_COPY_SHARE, 0,
+                                 ru ? L"Копир. код TMVS1" : L"Copy TMVS1 Code", false, BTN_DEFAULT, &kTipTmvsShare);
+                    addBtnStyled({ 565, y, 855, y + rowH }, ACT_TMVS_PASTE_SHARE, 0,
+                                 ru ? L"Встав. код TMVS1" : L"Paste TMVS1 Code", false, BTN_DEFAULT, &kTipTmvsShare);
+                    addBtnStyled({ 862, y, 1152, y + rowH }, ACT_TMVS_RESET_PRESET, 0,
+                                 ru ? L"Сброс пресета" : L"Reset Preset", false, BTN_AMBER);
+                    y += dy;
+                }
+            } else {
+                addUnlockAllBanner(y,
+                    L"Авто-настроение карт, коды TMVS1 и рискованные [EXP] опции скрыты в базовом режиме.",
+                    L"Auto map mood, Author Map Looks, TMVS1 codes & [EXP] options are hidden in Simple mode.",
+                    &kTipSimpleMode);
+            }
+        } else if (subTab == 1) {
+            // SUB-TAB 1: LIGHTING & RTX
+            if (rtxModeOn) {
+                addSection(y, L"ТРАССИРОВКА ЛУЧЕЙ (VOXEL GI / HARDWARE RTX)", L"RAY TRACING (VOXEL GI / HARDWARE RTX)", true);
+                {
+                    const wchar_t* engName = (cfg.rtxMode == VR_RTX_DXR)
+                        ? ((rtxSt.dxrProbed && !rtxSt.dxrSupported)
+                            ? (ru ? L"3D Voxel GI (авто-откат с DXR)" : L"3D Voxel GI (DXR fallback)")
+                            : L"Hardware RTX (DXR 1.1)")
+                        : (ru ? L"3D Voxel GI (без RT-ядер)" : L"3D Voxel GI (Any GPU)");
+                    swprintf_s(buf, ru ? L"Активен движок: %ls   |   Статус: %ls"
+                                       : L"Active engine: %ls   |   Status: %ls",
+                               engName, rtxStW.empty() ? L"..." : rtxStW.c_str());
+                    addInfoBanner(y, 48, RGB(20, 44, 62), RGB(68, 168, 224),
+                                  buf, RGB(180, 240, 255),
+                                  ru ? L"Экранные AO, Контактные тени, GI, Неон-спилл и SSR TMVS авто-отключены (нет двойных теней и шлейфов, +FPS)."
+                                     : L"Duplicate TMVS screen-space AO, Contact Shadows, GI, Neon Spill & SSR are auto-muted (no trails/double shadows, +FPS).",
+                                  RGB(150, 252, 210));
+                }
+                {
+                    const wchar_t* qLbl = (cfg.rtxQuality == 0) ? (ru ? L"Быстро (1 SPP)" : L"Perf (1 SPP)")
+                        : ((cfg.rtxQuality == 1) ? (ru ? L"Баланс (2 SPP)" : L"Bal. (2 SPP)") : (ru ? L"Высок. (4 SPP)" : L"High (4 SPP)"));
+                    RECT rL = addRowBox(y, rowH, ru ? L"Качество RT" : L"RT Quality", 218, &kTipRtxMode, RGB(255, 224, 152), false, 0);
+                    addStepper(rL, 122, ACT_RTX_QUALITY, qLbl, &kTipRtxMode, -1, 1, true, 34);
+                    const wchar_t* rqLbl = (cfg.rtxReflectQuality == 0) ? (ru ? L"Низкое" : L"Low")
+                        : ((cfg.rtxReflectQuality == 1) ? (ru ? L"Среднее" : L"Medium") : (ru ? L"Высокое" : L"High"));
+                    RECT rR = addRowBox(y, rowH, ru ? L"Качество отражений" : L"Reflection Quality", 218, &kTipRtxReflQual, RGB(180, 240, 255), false, 1);
+                    addStepper(rR, 122, ACT_RTX_REFL_QUALITY, rqLbl, &kTipRtxReflQual, -1, 1, true, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"RT Отраж. свет (GI)" : L"RT Bounce GI", 186, &kTipRtxMode, RGB(255, 224, 152), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxGiStrength * 100.0f)));
+                    addStepper(rL, 90, ACT_RTX_GI, buf, &kTipRtxMode, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"RT Отражения" : L"RT Reflections", 186, &kTipRtxMode, RGB(255, 224, 152), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxReflectStrength * 100.0f)));
+                    addStepper(rR, 90, ACT_RTX_REFL, buf, &kTipRtxMode, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"RT Тени и AO" : L"RT Shadows & AO", 186, &kTipRtxMode, RGB(255, 224, 152), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxShadowStrength * 100.0f)));
+                    addStepper(rL, 90, ACT_RTX_SHADOW, buf, &kTipRtxMode, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Дальность лучей" : L"RT Max Range", 186, &kTipRtxMode, RGB(255, 224, 152), false, 1);
+                    swprintf_s(buf, L"%.0f m", cfg.rtxMaxRange);
+                    addStepper(rR, 90, ACT_RTX_RANGE, buf, &kTipRtxMode, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Мягкие тени солнца" : L"Soft Sun Shadows", 186, nullptr, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%.2f", tm.softShadows);
+                    addStepper(rL, 90, ACT_TMVS_SOFT_SHADOWS, buf, nullptr, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Лампы и прожекторы" : L"Floodlights", 186, nullptr, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%.1f", tm.floodlights);
+                    addStepper(rR, 90, ACT_TMVS_FLOODLIGHTS, buf, nullptr, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    const wchar_t* vLbl = ru
+                        ? (cfg.rtxDebugView == 1 ? L"Сплит A|B" : cfg.rtxDebugView == 2 ? L"RT Отраж." : cfg.rtxDebugView == 3 ? L"RT Свет GI" : cfg.rtxDebugView == 4 ? L"RT Тени/AO" : cfg.rtxDebugView == 5 ? L"G-Buf Z+N" : L"Финал")
+                        : (cfg.rtxDebugView == 1 ? L"Split A|B" : cfg.rtxDebugView == 2 ? L"RT Refl" : cfg.rtxDebugView == 3 ? L"RT GI" : cfg.rtxDebugView == 4 ? L"RT Shadow" : cfg.rtxDebugView == 5 ? L"G-Buf Z+N" : L"Final");
+                    RECT rF = addRowBox(y, rowH, ru ? L"RTX Просмотр (сессия)" : L"RTX Preview (session)", 238, &kTipRtxView, RGB(180, 240, 255), true, 0);
+                    addStepper(rF, 142, ACT_RTX_DEBUG_VIEW, vLbl, &kTipRtxView, -1, 1, true, 34);
+                    y += dy;
+                }
+                addSection(y,
+                    cfg.rtxStylePreset == VR_RTX_STYLE_CUSTOM ? L"МАТЕРИАЛЫ И ВИЗУАЛЬНЫЙ СТИЛЬ (СВОЙ)" : L"МАТЕРИАЛЫ И ВИЗУАЛЬНЫЙ СТИЛЬ",
+                    cfg.rtxStylePreset == VR_RTX_STYLE_CUSTOM ? L"MATERIALS & VISUAL STYLE (CUSTOM)" : L"MATERIALS & VISUAL STYLE");
+                {
+                    const wchar_t* stLabels[3] = {
+                        ru ? L"Классика" : L"Classic",
+                        ru ? L"Фотореализм (AgX)" : L"Photoreal (AgX)",
+                        ru ? L"Кино / Неон (AgX)" : L"Cinematic / Neon"
+                    };
+                    for (int i = 0; i < 3; ++i) {
+                        const int sx = 268 + i * 297;
+                        const bool active = (cfg.rtxStylePreset == i);
+                        BtnStyle st = active ? (i == 2 ? BTN_AMBER : BTN_ACCENT) : BTN_DEFAULT;
+                        addBtnStyled({ sx, y, sx + 290, y + 36 }, ACT_RTX_SET_STYLE, i,
+                                     stLabels[i], active, st, &kTipRtxStyle);
+                    }
+                    y += 44;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Лак авто (Clearcoat)" : L"Car Clearcoat", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxClearcoat * 100.0f)));
+                    addStepper(rL, 90, ACT_RTX_CLEARCOAT, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Микро-блеск дорог" : L"Road Micro-Sheen", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxRoadSheen * 100.0f)));
+                    addStepper(rR, 90, ACT_RTX_ROAD_SHEEN, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Мокрый асфальт / лужи" : L"Wet Asphalt / Puddles", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxWetAsphalt * 100.0f)));
+                    addStepper(rL, 90, ACT_RTX_WET_ASPHALT, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Блики неона и ламп" : L"Neon / Lamp Specular", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxLocalSpec * 100.0f)));
+                    addStepper(rR, 90, ACT_RTX_LOCAL_SPEC, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Подсветка листвы" : L"Foliage Backlight", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxFoliageGlow * 100.0f)));
+                    addStepper(rL, 90, ACT_RTX_FOLIAGE_GLOW, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Свечение атмосферы" : L"Atmosphere Glow", 186, &kTipRtxStyle, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.rtxAtmoGlow * 100.0f)));
+                    addStepper(rR, 90, ACT_RTX_ATMO_GLOW, buf, &kTipRtxStyle, -1, 1, false, 34);
+                    y += dy;
+                }
+            } else {
+                addSection(y, L"ОСВЕЩЕНИЕ TMVS (ЭКРАННЫЙ РЕЖИМ — ДЛЯ ЛЮБЫХ GPU)", L"TMVS LIGHTING (SCREEN-SPACE — ANY GPU)");
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Затенение (AO)" : L"Ambient Occlusion", 186, nullptr, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%.1f", tm.aoStrength);
+                    addStepper(rL, 90, ACT_TMVS_AO, buf, nullptr, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Контактные тени" : L"Contact Shadows", 186, nullptr, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.shadowStrength * 100.0f)));
+                    addStepper(rR, 90, ACT_TMVS_SHADOWS, buf, nullptr, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Мягкие тени солнца" : L"Soft Sun Shadows", 186, nullptr, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%.2f", tm.softShadows);
+                    addStepper(rL, 90, ACT_TMVS_SOFT_SHADOWS, buf, nullptr, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Отражённый свет (GI)" : L"Bounce Light (GI)", 186, nullptr, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%.1f", tm.globalIllumination);
+                    addStepper(rR, 90, ACT_TMVS_GI, buf, nullptr, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Свет неона" : L"Neon Spill Light", 186, nullptr, RGB(234, 242, 250), false, 0);
+                    swprintf_s(buf, L"%.1f", tm.neonLight);
+                    addStepper(rL, 90, ACT_TMVS_NEON_LIGHT, buf, nullptr, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"Лампы и прожекторы" : L"Floodlights", 186, nullptr, RGB(234, 242, 250), false, 1);
+                    swprintf_s(buf, L"%.1f", tm.floodlights);
+                    addStepper(rR, 90, ACT_TMVS_FLOODLIGHTS, buf, nullptr, -1, 1, false, 34);
+                    y += dy;
+                }
+            }
+
+            addSection(y, L"ФАРЫ, АТМОСФЕРА И ЭФФЕКТЫ АВТО", L"HEADLIGHTS, ATMOSPHERE & CAR EFFECTS");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Фары машины" : L"Car Headlights", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.carHeadlights * 100.0f)));
+                addStepper(rL, 90, ACT_TMVS_HEADLIGHTS, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Неоновый след авто" : L"Car Neon Trail", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.1f", tm.neonTrail);
+                addStepper(rR, 90, ACT_TMVS_NEON_TRAIL, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Свечение (Bloom)" : L"Bloom", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.2f", tm.bloom);
+                addStepper(rL, 90, ACT_TMVS_BLOOM, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Объёмный свет" : L"Volumetric Light", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.1f", tm.volumetricLight);
+                addStepper(rR, 90, ACT_TMVS_VOLUMETRIC, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Лучи света (God Rays)" : L"God Rays", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.1f", tm.godRays);
+                addStepper(rL, 90, ACT_TMVS_GOD_RAYS, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Туман / Дымка" : L"Haze / Fog", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.1f", tm.fogDensity);
+                addStepper(rR, 90, ACT_TMVS_FOG, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+        } else if (subTab == 2) {
+            // SUB-TAB 2: SKY, WEATHER & WATER
+            addSection(y, L"НЕБО И НОЧЬ", L"SKY & NIGHT");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Режим неба" : L"Sky Mode", 232, nullptr, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 136, ACT_TMVS_SKY_MODE, GetTmvsSkyModeLoc(tm.skyMode, ru), nullptr, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Яркость неба" : L"Sky Brightness", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.1fx", tm.skyBrightness);
+                addStepper(rR, 90, ACT_TMVS_SKY_BRIGHT, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Поворот неба" : L"Sky Rotation", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.0f°", tm.skyRotation);
+                addStepper(rL, 90, ACT_TMVS_SKY_ROT, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Реальная ночь" : L"Real Night", 110, nullptr, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_TMVS_GAME_NIGHT, 0, tm.gameNight, nullptr);
+                y += dy;
+            }
+            {
+                RECT rN = addRowBox(y, rowH, ru ? L"Глубина ночи" : L"Night Depth", 186, nullptr, RGB(234, 242, 250), true);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.nightDepth * 100.0f)));
+                addStepper(rN, 90, ACT_TMVS_NIGHT_DEPTH, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            if (tm.skyMode == 3 || tm.skyMode == 5) {
+                RECT rL = addRowBox(y, rowH, ru ? L"Свет Чёрной дыры" : L"Black Hole Moon", 216, nullptr, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 120, ACT_TMVS_ENGINE_MOON, GetTmvsMoonModeLoc(tm.engineMoon, ru), nullptr, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Яркость луны ЧД" : L"BH Moon Power", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.2f", tm.blackHoleMoon);
+                addStepper(rR, 90, ACT_TMVS_BH_MOON, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+
+            addSection(y, L"ПОГОДА И ПОВЕРХНОСТЬ ДОРОГИ", L"WEATHER & ROAD SURFACE");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Дождь (3D)" : L"Rain (3D)", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.1f", tm.rain);
+                addStepper(rL, 90, ACT_TMVS_RAIN, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Снег (3D)" : L"Snow (3D)", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.1f", tm.snow);
+                addStepper(rR, 90, ACT_TMVS_SNOW, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Мокрый асфальт" : L"Wet Roads", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.wetness * 100.0f)));
+                addStepper(rL, 90, ACT_TMVS_WETNESS, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Лужи (Puddles)" : L"Puddles", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.puddles * 100.0f)));
+                addStepper(rR, 90, ACT_TMVS_EXP_PUDDLES, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Сухие отражения" : L"Dry Reflections", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.1f", tm.reflections);
+                addStepper(rL, 90, ACT_TMVS_EXP_REFL_STR, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Снежный покров" : L"Snow Cover", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.snowCover * 100.0f)));
+                addStepper(rR, 90, ACT_TMVS_SNOW_COVER, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Молнии" : L"Lightning", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.lightning * 100.0f)));
+                addStepper(rL, 90, ACT_TMVS_LIGHTNING, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Брызги за авто" : L"Car Spray", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.spray * 100.0f)));
+                addStepper(rR, 90, ACT_TMVS_SPRAY, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Звук погоды (дождь/гром)" : L"Weather Sound", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.weatherSound * 100.0f)));
+                addStepper(rL, 90, ACT_TMVS_WEATHER_SOUND, buf, nullptr, -1, 1, false, 34);
+                const wchar_t* reflNote = rtxModeOn
+                    ? (ru ? L"Отражения дорог: 3D RT/Voxel активны" : L"Road refl.: 3D RT/Voxel active")
+                    : (cfg.tmvsExpRoadReflections
+                        ? (ru ? L"Отражения дорог: [EXP] SSR включён" : L"Road refl.: [EXP] SSR enabled")
+                        : (ru ? L"Отражения дорог: небо (SSR в [EXP])" : L"Road refl.: sky (SSR in [EXP])"));
+                DrawBox(m_dibDC, { 717, y, 1152, y + rowH },
+                        rtxModeOn ? RGB(17, 50, 44) : RGB(24, 34, 48),
+                        rtxModeOn ? RGB(54, 198, 152) : RGB(56, 86, 122), 8);
+                DrawStr(m_dibDC, m_fontSmall, { 725, y, 1144, y + rowH }, reflNote,
+                        rtxModeOn ? RGB(150, 252, 210) : RGB(164, 212, 255),
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += dy;
+            }
+
+            addSection(y, L"ВОДА", L"WATER");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Вид воды" : L"Water Look", 216, nullptr, RGB(234, 242, 250), false, 0);
+                addStepper(rL, 120, ACT_TMVS_WATER_LOOK, GetTmvsWaterLookLoc(tm.waterLook, ru), nullptr, -1, 1, true, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность воды" : L"Water Clarity", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.waterClarity * 100.0f)));
+                addStepper(rR, 90, ACT_TMVS_WATER_CLARITY, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+        } else {
+            // SUB-TAB 3: COLOR & [EXP]
+            addSection(y, L"ЦВЕТОКОРРЕКЦИЯ И КОНВЕЙЕР", L"COLOR GRADING & PIPELINE");
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Экспозиция (EV)" : L"Exposure (EV)", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%+.1f", tm.exposure);
+                addStepper(rL, 90, ACT_TMVS_EXPOSURE, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Контраст" : L"Contrast", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.2f", tm.contrast);
+                addStepper(rR, 90, ACT_TMVS_CONTRAST, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Насыщенность" : L"Saturation", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.2f", tm.saturation);
+                addStepper(rL, 90, ACT_TMVS_SATURATION, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Сочность (Vibrance)" : L"Vibrance", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%+.2f", tm.vibrance);
+                addStepper(rR, 90, ACT_TMVS_VIBRANCE, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Температура" : L"Temperature", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%+.2f", tm.temperature);
+                addStepper(rL, 90, ACT_TMVS_TEMPERATURE, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Тонмаппинг" : L"Tone Curve", 190, nullptr, RGB(234, 242, 250), false, 1);
+                addStepper(rR, 94, ACT_TMVS_TONE_CURVE, GetTmvsToneCurveLoc(tm.toneCurve, ru), nullptr, -1, 1, true, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Резкость TMVS" : L"TMVS Sharpen", 196, nullptr, RGB(234, 242, 250), false, 0);
+                if (tm.sharpenSuppressedByCas) {
+                    wcscpy_s(buf, L"0% (CAS)");
+                } else {
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.sharpen * 100.0f)));
+                }
+                addStepper(rL, 100, ACT_TMVS_SHARPEN, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Авто-откл. резкости при CAS" : L"Auto-Mute Sharpen w/ CAS", 110, &kTipAutoCas, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_TMVS_AUTO_SUPPRESS_SHARPEN, 0, cfg.tmvsAutoSuppressSharpenWithCas, &kTipAutoCas);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"HDR-этап (до тонмапа)" : L"HDR Stage (pre-tonemap)", 110, nullptr, RGB(234, 242, 250), false, 0);
+                addToggleBtn(rL, ACT_TMVS_HDR_STAGE, 0, tm.hdrStage, nullptr);
+                RECT rR = addRowBox(y, rowH, ru ? L"Источники света движка" : L"Engine Light Draws", 110, nullptr, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_TMVS_ENGINE_LIGHTS, 0, tm.engineLightDraws, nullptr);
+                y += dy;
+            }
+
+            const bool anyTmvsExpOn = cfg.tmvsExpLensDrops || cfg.tmvsExpRoadReflections || cfg.tmvsExpVolumetricClouds ||
+                                      cfg.tmvsExpMotionBlur || cfg.tmvsExpDof || cfg.tmvsExpLensFlare ||
+                                      cfg.tmvsExpChromaticAberration || cfg.tmvsExpVignetteGrain ||
+                                      cfg.tmvsExpEngineTweaks || cfg.tmvsExpDebugView;
+            if (!simple || anyTmvsExpOn) {
+                addSection(y, L"[EXP] РИСКОВАННЫЕ ЭФФЕКТЫ ДЛЯ VR (НА СВОЙ СТРАХ И РИСК)", L"[EXP] RISKY VR EFFECTS (AT YOUR OWN RISK)", true);
+                DrawBox(m_dibDC, { 268, y, 1152, y + 32 }, RGB(54, 34, 14), RGB(190, 128, 42), 7);
+                DrawStr(m_dibDC, m_fontSmall, { 278, y, 1142, y + 32 },
+                        ru ? L"Внимание: могут вызывать двоение, укачивание, артефакты стерео или просадку FPS. По умолчанию ВСЁ выключено."
+                           : L"Warning: may cause stereo mismatch, motion sickness or heavy FPS loss in VR. Everything here is OFF by default.",
+                        RGB(255, 220, 148), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += 38;
+
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Капли на линзе" : L"[EXP] Lens Drops (2D)", 110, &kTipTmvsDrops, RGB(255, 224, 152), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_EXP_LENS_DROPS, 0, cfg.tmvsExpLensDrops, &kTipTmvsDrops);
+                    RECT rR = addRowBox(y, rowH, ru ? L"[EXP] Экранные отраж. SSR" : L"[EXP] Screen-Space SSR", rtxModeOn ? 168 : 110, &kTipTmvsSsr, RGB(255, 224, 152), false, 1);
+                    if (rtxModeOn) {
+                        addBtnStyled({ rR.right - 160, rR.top + 4, rR.right - 8, rR.bottom - 4 }, ACT_TMVS_EXP_ROAD_REFL, 0,
+                                     ru ? L"Авто-ВЫКЛ (RTX)" : L"Auto-OFF (RTX)", false, BTN_DEFAULT, &kTipTmvsSsr);
+                    } else {
+                        addToggleBtn(rR, ACT_TMVS_EXP_ROAD_REFL, 0, cfg.tmvsExpRoadReflections, &kTipTmvsSsr);
+                    }
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Объёмные облака" : L"[EXP] Volumetric Clouds", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_EXP_VOL_CLOUDS, 0, cfg.tmvsExpVolumetricClouds, &kTipTmvsExpWarn);
+                    RECT rR = addRowBox(y, rowH, ru ? L"[EXP] Motion Blur" : L"[EXP] Motion Blur", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    addToggleBtn(rR, ACT_TMVS_EXP_MOTION_BLUR, 0, cfg.tmvsExpMotionBlur, &kTipTmvsExpWarn);
+                    y += dy;
+                }
+                if (cfg.tmvsExpVolumetricClouds || cfg.tmvsExpMotionBlur) {
+                    RECT rL = addRowBox(y, rowH, ru ? L"  Сила облаков" : L"  Clouds Strength", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.volumetricClouds * 100.0f)));
+                    addStepper(rL, 90, ACT_TMVS_EXP_CLOUD_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"  Сила Motion Blur" : L"  Motion Blur Amount", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    swprintf_s(buf, L"%.1f", tm.motionBlur);
+                    addStepper(rR, 90, ACT_TMVS_EXP_MB_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Глубина резк. (DoF)" : L"[EXP] Depth of Field", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_EXP_DOF, 0, cfg.tmvsExpDof, &kTipTmvsExpWarn);
+                    RECT rR = addRowBox(y, rowH, ru ? L"[EXP] Блики линз (Flare)" : L"[EXP] Lens Flare", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    addToggleBtn(rR, ACT_TMVS_EXP_LENS_FLARE, 0, cfg.tmvsExpLensFlare, &kTipTmvsExpWarn);
+                    y += dy;
+                }
+                if (cfg.tmvsExpDof || cfg.tmvsExpLensFlare) {
+                    RECT rL = addRowBox(y, rowH, ru ? L"  Сила DoF" : L"  DoF Strength", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.depthOfField * 100.0f)));
+                    addStepper(rL, 90, ACT_TMVS_EXP_DOF_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"  Сила Lens Flare" : L"  Lens Flare Amount", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    swprintf_s(buf, L"%.2f", tm.lensFlare);
+                    addStepper(rR, 90, ACT_TMVS_EXP_FLARE_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    y += dy;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Хром. аберрация" : L"[EXP] Chromatic Aberr.", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_EXP_CA, 0, cfg.tmvsExpChromaticAberration, &kTipTmvsExpWarn);
+                    RECT rR = addRowBox(y, rowH, ru ? L"[EXP] Виньетка и зерно" : L"[EXP] Vignette & Grain", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    addToggleBtn(rR, ACT_TMVS_EXP_VIG_GRAIN, 0, cfg.tmvsExpVignetteGrain, &kTipTmvsExpWarn);
+                    y += dy;
+                }
+                if (cfg.tmvsExpChromaticAberration || cfg.tmvsExpVignetteGrain) {
+                    RECT rL = addRowBox(y, rowH, ru ? L"  Хром. аберрация" : L"  CA Amount", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 0);
+                    swprintf_s(buf, L"%.2f", tm.chromaticAberration);
+                    addStepper(rL, 90, ACT_TMVS_EXP_CA_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"  Виньетка / Зерно" : L"  Vignette", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.vignette * 100.0f)));
+                    addStepper(rR, 90, ACT_TMVS_EXP_VIG_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                    y += dy;
+                    if (cfg.tmvsExpVignetteGrain) {
+                        RECT rG = addRowBox(y, rowH, ru ? L"  Плёночное зерно (Film Grain)" : L"  Film Grain Strength", 186, &kTipTmvsExpWarn, RGB(255, 224, 152), true);
+                        swprintf_s(buf, L"%.2f", tm.filmGrain);
+                        addStepper(rG, 90, ACT_TMVS_EXP_GRAIN_STR, buf, &kTipTmvsExpWarn, -1, 1, false, 34);
+                        y += dy;
+                    }
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Твики движка (память)" : L"[EXP] Engine Tweaks", 110, &kTipTmvsTweaks, RGB(255, 224, 152), false, 0);
+                    addToggleBtn(rL, ACT_TMVS_EXP_TWEAKS, 0, cfg.tmvsExpEngineTweaks, &kTipTmvsTweaks);
+                    RECT rR = addRowBox(y, rowH, ru ? L"[EXP] Отладка буферов" : L"[EXP] Buffer Debug View", 110, &kTipTmvsExpWarn, RGB(255, 224, 152), false, 1);
+                    addToggleBtn(rR, ACT_TMVS_EXP_DEBUG_TOGGLE, 0, cfg.tmvsExpDebugView, &kTipTmvsExpWarn);
+                    y += dy;
+                }
+                if (cfg.tmvsExpEngineTweaks) {
+                    RECT rL = addRowBox(y, rowH, ru ? L"  Дальность отсечения" : L"  View Distance", 190, &kTipTmvsTweaks, RGB(255, 224, 152), false, 0);
+                    addStepper(rL, 94, ACT_TMVS_EXP_VIEW_DIST, GetTmvsViewDistLoc(tm.viewDistance, ru), &kTipTmvsTweaks, -1, 1, true, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"  Детальность блоков" : L"  Block Detail", 190, &kTipTmvsTweaks, RGB(255, 224, 152), false, 1);
+                    addStepper(rR, 94, ACT_TMVS_EXP_BLOCK_DETAIL, GetTmvsBlockDetailLoc(tm.blockDetail, ru), &kTipTmvsTweaks, -1, 1, true, 34);
+                    y += dy;
+                }
+                if (cfg.tmvsExpDebugView) {
+                    RECT rD = addRowBox(y, rowH, ru ? L"  Режим отладки (Debug Buffer)" : L"  Debug Buffer Mode", 260, &kTipTmvsExpWarn, RGB(255, 224, 152), true);
+                    addStepper(rD, 164, ACT_TMVS_EXP_DEBUG_VIEW, GetTmvsDebugViewLoc(tm.debugView, ru), &kTipTmvsExpWarn, -1, 1, true, 34);
+                    y += dy;
+                }
+                addBtnStyled({ 268, y + 2, 1152, y + 40 }, ACT_TMVS_RESET_EXP, 0,
+                             ru ? L"Сбросить все [EXP] эффекты TMVS и RTX к безопасным (ВЫКЛ)" : L"Reset All [EXP] TMVS & RTX Effects to Safe Defaults (OFF)",
+                             false, BTN_AMBER);
+                y += 48;
+            } else {
+                addUnlockAllBanner(y,
+                    L"Рискованные [EXP] эффекты (капли, SSR, облака, DoF, Motion Blur) скрыты в базовом режиме.",
+                    L"Risky [EXP] effects (drops, SSR, clouds, DoF, Motion Blur) are hidden in Simple mode.",
+                    &kTipSimpleMode);
+            }
         }
         trackBottom(y);
     } else if (curPage == PAGE_GEN_EDITORS) {
@@ -4271,6 +5589,13 @@ LRESULT CALLBACK VRSettingsUI::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
 }
 
 LRESULT VRSettingsUI::HandleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (VRAutotest::IsActive()) {
+        if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
+        if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
+        if (msg == WM_NCACTIVATE && wp == FALSE) return TRUE;
+        if (msg == WM_KILLFOCUS) return 0;
+    }
+
     WNDPROC orig = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_hwndMutex);

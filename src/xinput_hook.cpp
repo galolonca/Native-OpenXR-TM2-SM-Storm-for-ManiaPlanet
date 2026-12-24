@@ -1,5 +1,6 @@
 #include "xinput_hook.h"
 #include "openxr_manager.h"
+#include "vr_config.h"
 #include "log.h"
 #include "MinHook.h"
 
@@ -25,6 +26,8 @@ PFN_XInputSetState g_origXInputSetState = nullptr;
 
 std::atomic<bool> g_installed{ false };
 std::atomic<bool> g_loggedFirstMerge{ false };
+std::atomic<bool> g_loggedVirtualPadReady{ false };
+std::atomic<uint64_t> g_lastSlot0PollMs{ 0 };
 
 std::mutex     g_stateMutex;
 XINPUT_GAMEPAD g_lastMergedPad{};
@@ -56,24 +59,52 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
         return res;
     }
 
+    g_lastSlot0PollMs.store(GetTickCount64(), std::memory_order_relaxed);
+
     VRControllerInput in{};
     OpenXRManager::Get().GetControllerInput(in);
+    const bool hadPhysicalPad = (res == ERROR_SUCCESS);
+    const bool enableCtrl = GetEnableControllersAtomic().load(std::memory_order_relaxed);
+
+    auto notifyPhysicalActivity = [&]() {
+        if (hadPhysicalPad) {
+            const XINPUT_GAMEPAD& rawGp = pState->Gamepad;
+            if (rawGp.wButtons != 0 ||
+                rawGp.bLeftTrigger > 25 || rawGp.bRightTrigger > 25 ||
+                std::abs(static_cast<int>(rawGp.sThumbLX)) > 5500 ||
+                std::abs(static_cast<int>(rawGp.sThumbLY)) > 5500 ||
+                std::abs(static_cast<int>(rawGp.sThumbRX)) > 5500 ||
+                std::abs(static_cast<int>(rawGp.sThumbRY)) > 5500) {
+                OpenXRManager::Get().NotifyNonVrDriveInput();
+            }
+        }
+    };
+
     if (!in.active && !in.suppressXInput) {
-        return res;
+        if (!enableCtrl) {
+            return res;
+        }
+        if (hadPhysicalPad) {
+            notifyPhysicalActivity();
+            return res;
+        }
+        std::memset(pState, 0, sizeof(XINPUT_STATE));
+        {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            if (!g_hasLastPad || std::memcmp(&g_lastMergedPad, &pState->Gamepad, sizeof(XINPUT_GAMEPAD)) != 0) {
+                g_lastMergedPad = pState->Gamepad;
+                g_hasLastPad = true;
+                ++g_packetNumber;
+            }
+            pState->dwPacketNumber = g_packetNumber;
+        }
+        if (!g_loggedVirtualPadReady.exchange(true, std::memory_order_relaxed)) {
+            LOG("Virtual XInput pad 0 kept connected (awaiting active VR controller input)");
+        }
+        return ERROR_SUCCESS;
     }
 
-    const bool hadPhysicalPad = (res == ERROR_SUCCESS);
-    if (hadPhysicalPad) {
-        const XINPUT_GAMEPAD& rawGp = pState->Gamepad;
-        if (rawGp.wButtons != 0 ||
-            rawGp.bLeftTrigger > 25 || rawGp.bRightTrigger > 25 ||
-            std::abs(static_cast<int>(rawGp.sThumbLX)) > 5500 ||
-            std::abs(static_cast<int>(rawGp.sThumbLY)) > 5500 ||
-            std::abs(static_cast<int>(rawGp.sThumbRX)) > 5500 ||
-            std::abs(static_cast<int>(rawGp.sThumbRY)) > 5500) {
-            OpenXRManager::Get().NotifyNonVrDriveInput();
-        }
-    }
+    notifyPhysicalActivity();
     if (in.suppressXInput) {
         if (hadPhysicalPad) {
             return res;
@@ -152,6 +183,9 @@ DWORD WINAPI Hooked_XInputSetState(DWORD dwUserIndex, XINPUT_VIBRATION* pVibrati
     VRControllerInput in{};
     OpenXRManager::Get().GetControllerInput(in);
     if (!in.active && !in.suppressXInput) {
+        if (GetEnableControllersAtomic().load(std::memory_order_relaxed) && res != ERROR_SUCCESS) {
+            return ERROR_SUCCESS;
+        }
         return res;
     }
     if (in.suppressXInput) {
@@ -214,6 +248,8 @@ bool Install() {
 void Uninstall() {
     g_installed.store(false);
     g_loggedFirstMerge.store(false);
+    g_loggedVirtualPadReady.store(false);
+    g_lastSlot0PollMs.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_hasLastPad = false;
     g_packetNumber = 1;
@@ -221,6 +257,10 @@ void Uninstall() {
 
 bool IsInstalled() {
     return g_installed.load(std::memory_order_relaxed);
+}
+
+uint64_t GetLastSlot0PollMs() {
+    return g_lastSlot0PollMs.load(std::memory_order_relaxed);
 }
 
 } // namespace XInputHook

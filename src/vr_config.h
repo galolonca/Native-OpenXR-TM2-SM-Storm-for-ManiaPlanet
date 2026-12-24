@@ -31,6 +31,21 @@ enum VRStereoMethod : int {
     VR_STEREO_COUNT = 2
 };
 
+enum VRRtxMode : int {
+    VR_RTX_OFF = 0,
+    VR_RTX_VOXEL = 1, // 3D Voxel Radiance Clipmap GI & Reflections ("Lumen-lite", D3D11 Compute)
+    VR_RTX_DXR = 2,   // Hardware DXR Tier 1.1 RayQuery (RTX RT Cores via D3D11<->D3D12 Interop)
+    VR_RTX_COUNT = 3
+};
+
+enum VRRtxStylePreset : int {
+    VR_RTX_STYLE_CLASSIC = 0,   // Clean baseline look (zero stylization)
+    VR_RTX_STYLE_PHOTOREAL = 1, // Forza / GT7 clearcoat + dry micro-sheen + foliage SSS + AgX
+    VR_RTX_STYLE_CINEMATIC = 2, // Cyberpunk / NFS damp asphalt puddles + vivid neon GGX + AgX
+    VR_RTX_STYLE_CUSTOM = 3,    // User-tuned individual style sliders
+    VR_RTX_STYLE_COUNT = 4
+};
+
 enum EditorUiMode : int {
     EDITOR_UI_WRIST = 0,
     EDITOR_UI_DESK = 1,
@@ -482,6 +497,8 @@ struct VRConfig {
     bool disableVsync = true;
     bool nativeVrResolution = true;
     float vrResolutionScale = 1.00f;
+    bool vrSquareAspectRender = false;       // Native 1:1 eye-aspect rendering instead of 16:9
+    bool reuseDualEyePssm = true;            // Native Dual-Eye PSSM shadow cascade reuse
     int desktopMirrorMode = VR_MIRROR_STABILIZED;
     float desktopMirrorZoom = 1.15f;
     float casSharpening = 0.0f; // [EXP] AMD CAS Sharpening [0..1]
@@ -580,6 +597,40 @@ struct VRConfig {
     int   smHudPanelAnchor[SM_HUD_PANEL_COUNT]  = { SM_HUD_ANCHOR_HEAD, SM_HUD_ANCHOR_HEAD, SM_HUD_ANCHOR_HEAD, SM_HUD_ANCHOR_HEAD };
     HudPanelPose smHudPanels[SM_HUD_PANEL_COUNT];
 
+    // TM-Vibrant-Shaders (TMVS) integrated ManiaPlanet D3D11 core
+    bool tmvsEnabled = true;
+    int  tmvsVrQuality = 1; // 0=Full, 1=Balanced VR, 2=Fast VR
+    int  tmvsSmaaQuality = 2; // 0=Off, 1=Medium, 2=High, 3=Ultra
+    bool tmvsAutoSuppressSharpenWithCas = true;
+    // [EXP] VR-risky TMVS effects (all OFF by default; users opt in at their own risk)
+    bool tmvsExpLensDrops = false;
+    bool tmvsExpRoadReflections = false;
+    bool tmvsExpVolumetricClouds = false;
+    bool tmvsExpMotionBlur = false;
+    bool tmvsExpDof = false;
+    bool tmvsExpLensFlare = false;
+    bool tmvsExpChromaticAberration = false;
+    bool tmvsExpVignetteGrain = false;
+    bool tmvsExpEngineTweaks = false;
+    bool tmvsExpDebugView = false;
+
+    // [EXP] Experimental Ray Tracing (OFF by default)
+    int   rtxMode = VR_RTX_OFF;
+    int   rtxQuality = 1;           // 0=Perf (1 SPP), 1=Balanced (2 SPP), 2=High (4 SPP)
+    int   rtxReflectQuality = 1;    // 0=Low (RTX res), 1=Medium (1280p), 2=High (up to 1920p native)
+    float rtxGiStrength = 1.00f;    // [0.0..2.0]
+    float rtxReflectStrength = 1.00f; // [0.0..2.0]
+    float rtxShadowStrength = 0.85f;  // [0.0..1.5]
+    float rtxMaxRange = 64.0f;        // [24.0..128.0] m
+    int   rtxDebugView = 0;           // Session-only preview: 0=Final, 1=Split A|B, 2=RT Refl, 3=RT GI, 4=RT Shadow/AO
+    int   rtxStylePreset = VR_RTX_STYLE_PHOTOREAL; // 0=Classic, 1=Photoreal, 2=Cinematic Neon, 3=Custom
+    float rtxClearcoat = 0.85f;       // [0.0..1.5]
+    float rtxRoadSheen = 0.55f;       // [0.0..1.5]
+    float rtxWetAsphalt = 0.00f;      // [0.0..1.5]
+    float rtxLocalSpec = 0.70f;       // [0.0..2.0]
+    float rtxFoliageGlow = 0.55f;     // [0.0..1.5]
+    float rtxAtmoGlow = 0.25f;        // [0.0..1.5]
+
     int uiLanguage = VR_LANG_AUTO;
     bool uiSimpleMode = true; // true = clean Simple mode, false = All/Expert settings
     int menuCtrlCombo = VR_MENU_CTRL_BTN_A;
@@ -635,6 +686,26 @@ inline std::atomic<int>& GetActivePresetAtomic() {
 
 inline std::atomic<int>& GetStereoMethodAtomic() {
     static std::atomic<int> val{ VR_STEREO_DUAL_EYE };
+    return val;
+}
+
+inline std::atomic<bool>& GetTmvsEnabledAtomic() {
+    static std::atomic<bool> val{ true };
+    return val;
+}
+
+inline std::atomic<bool>& GetEnableControllersAtomic() {
+    static std::atomic<bool> val{ true };
+    return val;
+}
+
+inline std::atomic<bool>& GetReuseDualEyePssmAtomic() {
+    static std::atomic<bool> val{ true };
+    return val;
+}
+
+inline std::atomic<int>& GetRtxModeAtomic() {
+    static std::atomic<int> val{ VR_RTX_OFF };
     return val;
 }
 
@@ -1003,6 +1074,8 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "disableVsync=%d\n", cfg.disableVsync ? 1 : 0);
     fprintf(f, "nativeVrResolution=%d\n", cfg.nativeVrResolution ? 1 : 0);
     fprintf(f, "vrResolutionScale=%.3f\n", cfg.vrResolutionScale);
+    fprintf(f, "vrSquareAspectRender=%d\n", cfg.vrSquareAspectRender ? 1 : 0);
+    fprintf(f, "reuseDualEyePssm=%d\n", cfg.reuseDualEyePssm ? 1 : 0);
     fprintf(f, "desktopMirrorMode=%d\n", std::clamp(cfg.desktopMirrorMode, 0, VR_MIRROR_COUNT - 1));
     fprintf(f, "desktopMirrorZoom=%.3f\n", std::clamp(cfg.desktopMirrorZoom, 1.00f, 1.40f));
     fprintf(f, "casSharpening=%.3f\n", std::clamp(cfg.casSharpening, 0.0f, 1.0f));
@@ -1129,6 +1202,42 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     GetCarShadowDistScaleAtomic().store(std::clamp(cfg.carShadowDistScale, 1.0f, 4.0f), std::memory_order_relaxed);
     GetActivePresetAtomic().store(cfg.presetIndex, std::memory_order_relaxed);
     GetStereoMethodAtomic().store(std::clamp(cfg.stereoMethod, 0, VR_STEREO_COUNT - 1), std::memory_order_relaxed);
+    GetTmvsEnabledAtomic().store(cfg.tmvsEnabled, std::memory_order_relaxed);
+    GetEnableControllersAtomic().store(cfg.enableControllers, std::memory_order_relaxed);
+    GetReuseDualEyePssmAtomic().store(cfg.reuseDualEyePssm, std::memory_order_relaxed);
+    GetRtxModeAtomic().store(std::clamp(cfg.rtxMode, 0, VR_RTX_COUNT - 1), std::memory_order_relaxed);
+
+    fprintf(f, "\n[TMVS]\n");
+    fprintf(f, "enabled=%d\n", cfg.tmvsEnabled ? 1 : 0);
+    fprintf(f, "vrQuality=%d\n", std::clamp(cfg.tmvsVrQuality, 0, 2));
+    fprintf(f, "smaaQuality=%d\n", std::clamp(cfg.tmvsSmaaQuality, 0, 3));
+    fprintf(f, "autoSuppressSharpenWithCas=%d\n", cfg.tmvsAutoSuppressSharpenWithCas ? 1 : 0);
+    fprintf(f, "expLensDrops=%d\n", cfg.tmvsExpLensDrops ? 1 : 0);
+    fprintf(f, "expRoadReflections=%d\n", cfg.tmvsExpRoadReflections ? 1 : 0);
+    fprintf(f, "expVolumetricClouds=%d\n", cfg.tmvsExpVolumetricClouds ? 1 : 0);
+    fprintf(f, "expMotionBlur=%d\n", cfg.tmvsExpMotionBlur ? 1 : 0);
+    fprintf(f, "expDof=%d\n", cfg.tmvsExpDof ? 1 : 0);
+    fprintf(f, "expLensFlare=%d\n", cfg.tmvsExpLensFlare ? 1 : 0);
+    fprintf(f, "expChromaticAberration=%d\n", cfg.tmvsExpChromaticAberration ? 1 : 0);
+    fprintf(f, "expVignetteGrain=%d\n", cfg.tmvsExpVignetteGrain ? 1 : 0);
+    fprintf(f, "expEngineTweaks=%d\n", cfg.tmvsExpEngineTweaks ? 1 : 0);
+    fprintf(f, "expDebugView=%d\n", cfg.tmvsExpDebugView ? 1 : 0);
+
+    fprintf(f, "\n[RTX]\n");
+    fprintf(f, "mode=%d\n", std::clamp(cfg.rtxMode, 0, VR_RTX_COUNT - 1));
+    fprintf(f, "quality=%d\n", std::clamp(cfg.rtxQuality, 0, 2));
+    fprintf(f, "reflectQuality=%d\n", std::clamp(cfg.rtxReflectQuality, 0, 2));
+    fprintf(f, "giStrength=%.2f\n", std::clamp(cfg.rtxGiStrength, 0.0f, 2.0f));
+    fprintf(f, "reflectStrength=%.2f\n", std::clamp(cfg.rtxReflectStrength, 0.0f, 2.0f));
+    fprintf(f, "shadowStrength=%.2f\n", std::clamp(cfg.rtxShadowStrength, 0.0f, 1.5f));
+    fprintf(f, "maxRange=%.1f\n", std::clamp(cfg.rtxMaxRange, 24.0f, 128.0f));
+    fprintf(f, "stylePreset=%d\n", std::clamp(cfg.rtxStylePreset, 0, VR_RTX_STYLE_COUNT - 1));
+    fprintf(f, "clearcoat=%.2f\n", std::clamp(cfg.rtxClearcoat, 0.0f, 1.5f));
+    fprintf(f, "roadSheen=%.2f\n", std::clamp(cfg.rtxRoadSheen, 0.0f, 1.5f));
+    fprintf(f, "wetAsphalt=%.2f\n", std::clamp(cfg.rtxWetAsphalt, 0.0f, 1.5f));
+    fprintf(f, "localSpec=%.2f\n", std::clamp(cfg.rtxLocalSpec, 0.0f, 2.0f));
+    fprintf(f, "foliageGlow=%.2f\n", std::clamp(cfg.rtxFoliageGlow, 0.0f, 1.5f));
+    fprintf(f, "atmoGlow=%.2f\n", std::clamp(cfg.rtxAtmoGlow, 0.0f, 1.5f));
 
     fprintf(f, "\n[Keybinds]\n");
     for (int i = 0; i < HK_COUNT; ++i) {
@@ -1147,6 +1256,33 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
 inline void SaveVRConfig() {
     std::lock_guard<std::mutex> lock(GetVRConfigMutex());
     SaveVRConfigUnlocked(GetVRConfig());
+}
+
+inline void ApplyRtxStylePresetToConfigUnlocked(VRConfig& cfg, int preset) {
+    preset = std::clamp(preset, 0, VR_RTX_STYLE_COUNT - 1);
+    cfg.rtxStylePreset = preset;
+    if (preset == VR_RTX_STYLE_CLASSIC) {
+        cfg.rtxClearcoat = 0.0f;
+        cfg.rtxRoadSheen = 0.0f;
+        cfg.rtxWetAsphalt = 0.0f;
+        cfg.rtxLocalSpec = 0.0f;
+        cfg.rtxFoliageGlow = 0.0f;
+        cfg.rtxAtmoGlow = 0.0f;
+    } else if (preset == VR_RTX_STYLE_PHOTOREAL) {
+        cfg.rtxClearcoat = 0.85f;
+        cfg.rtxRoadSheen = 0.55f;
+        cfg.rtxWetAsphalt = 0.00f;
+        cfg.rtxLocalSpec = 0.70f;
+        cfg.rtxFoliageGlow = 0.55f;
+        cfg.rtxAtmoGlow = 0.25f;
+    } else if (preset == VR_RTX_STYLE_CINEMATIC) {
+        cfg.rtxClearcoat = 1.15f;
+        cfg.rtxRoadSheen = 0.95f;
+        cfg.rtxWetAsphalt = 0.65f;
+        cfg.rtxLocalSpec = 1.45f;
+        cfg.rtxFoliageGlow = 0.80f;
+        cfg.rtxAtmoGlow = 0.70f;
+    }
 }
 
 inline void ResetActiveCarProfileUnlocked(VRConfig& cfg) {
@@ -1202,6 +1338,8 @@ inline void LoadVRConfig() {
     cfg.disableVsync = (GetPrivateProfileIntA("VR", "disableVsync", cfg.disableVsync ? 1 : 0, path) != 0);
     cfg.nativeVrResolution = (GetPrivateProfileIntA("VR", "nativeVrResolution", cfg.nativeVrResolution ? 1 : 0, path) != 0);
     cfg.vrResolutionScale = std::clamp(ReadIniFloat("VR", "vrResolutionScale", cfg.vrResolutionScale, path), 0.50f, 1.50f);
+    cfg.vrSquareAspectRender = (GetPrivateProfileIntA("VR", "vrSquareAspectRender", cfg.vrSquareAspectRender ? 1 : 0, path) != 0);
+    cfg.reuseDualEyePssm = (GetPrivateProfileIntA("VR", "reuseDualEyePssm", cfg.reuseDualEyePssm ? 1 : 0, path) != 0);
     cfg.desktopMirrorMode = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "desktopMirrorMode", cfg.desktopMirrorMode, path)), 0, VR_MIRROR_COUNT - 1);
     cfg.desktopMirrorZoom = std::clamp(ReadIniFloat("VR", "desktopMirrorZoom", cfg.desktopMirrorZoom, path), 1.00f, 1.40f);
     cfg.casSharpening = std::clamp(ReadIniFloat("VR", "casSharpening", cfg.casSharpening, path), 0.0f, 1.0f);
@@ -1335,6 +1473,36 @@ inline void LoadVRConfig() {
     cfg.ctrlBindPreset = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindPreset", cfg.ctrlBindPreset, path)), 0, VR_CTRL_BTN_COUNT - 1);
     cfg.ctrlBindHandedness = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindHandedness", cfg.ctrlBindHandedness, path)), 0, VR_CTRL_BTN_COUNT - 1);
 
+    cfg.tmvsEnabled = (GetPrivateProfileIntA("TMVS", "enabled", cfg.tmvsEnabled ? 1 : 0, path) != 0);
+    cfg.tmvsVrQuality = std::clamp(static_cast<int>(GetPrivateProfileIntA("TMVS", "vrQuality", cfg.tmvsVrQuality, path)), 0, 2);
+    cfg.tmvsSmaaQuality = std::clamp(static_cast<int>(GetPrivateProfileIntA("TMVS", "smaaQuality", cfg.tmvsSmaaQuality, path)), 0, 3);
+    cfg.tmvsAutoSuppressSharpenWithCas = (GetPrivateProfileIntA("TMVS", "autoSuppressSharpenWithCas", cfg.tmvsAutoSuppressSharpenWithCas ? 1 : 0, path) != 0);
+    cfg.tmvsExpLensDrops = (GetPrivateProfileIntA("TMVS", "expLensDrops", cfg.tmvsExpLensDrops ? 1 : 0, path) != 0);
+    cfg.tmvsExpRoadReflections = (GetPrivateProfileIntA("TMVS", "expRoadReflections", cfg.tmvsExpRoadReflections ? 1 : 0, path) != 0);
+    cfg.tmvsExpVolumetricClouds = (GetPrivateProfileIntA("TMVS", "expVolumetricClouds", cfg.tmvsExpVolumetricClouds ? 1 : 0, path) != 0);
+    cfg.tmvsExpMotionBlur = (GetPrivateProfileIntA("TMVS", "expMotionBlur", cfg.tmvsExpMotionBlur ? 1 : 0, path) != 0);
+    cfg.tmvsExpDof = (GetPrivateProfileIntA("TMVS", "expDof", cfg.tmvsExpDof ? 1 : 0, path) != 0);
+    cfg.tmvsExpLensFlare = (GetPrivateProfileIntA("TMVS", "expLensFlare", cfg.tmvsExpLensFlare ? 1 : 0, path) != 0);
+    cfg.tmvsExpChromaticAberration = (GetPrivateProfileIntA("TMVS", "expChromaticAberration", cfg.tmvsExpChromaticAberration ? 1 : 0, path) != 0);
+    cfg.tmvsExpVignetteGrain = (GetPrivateProfileIntA("TMVS", "expVignetteGrain", cfg.tmvsExpVignetteGrain ? 1 : 0, path) != 0);
+    cfg.tmvsExpEngineTweaks = (GetPrivateProfileIntA("TMVS", "expEngineTweaks", cfg.tmvsExpEngineTweaks ? 1 : 0, path) != 0);
+    cfg.tmvsExpDebugView = (GetPrivateProfileIntA("TMVS", "expDebugView", cfg.tmvsExpDebugView ? 1 : 0, path) != 0);
+
+    cfg.rtxMode = std::clamp(static_cast<int>(GetPrivateProfileIntA("RTX", "mode", cfg.rtxMode, path)), 0, VR_RTX_COUNT - 1);
+    cfg.rtxQuality = std::clamp(static_cast<int>(GetPrivateProfileIntA("RTX", "quality", cfg.rtxQuality, path)), 0, 2);
+    cfg.rtxReflectQuality = std::clamp(static_cast<int>(GetPrivateProfileIntA("RTX", "reflectQuality", cfg.rtxReflectQuality, path)), 0, 2);
+    cfg.rtxGiStrength = std::clamp(ReadIniFloat("RTX", "giStrength", cfg.rtxGiStrength, path), 0.0f, 2.0f);
+    cfg.rtxReflectStrength = std::clamp(ReadIniFloat("RTX", "reflectStrength", cfg.rtxReflectStrength, path), 0.0f, 2.0f);
+    cfg.rtxShadowStrength = std::clamp(ReadIniFloat("RTX", "shadowStrength", cfg.rtxShadowStrength, path), 0.0f, 1.5f);
+    cfg.rtxMaxRange = std::clamp(ReadIniFloat("RTX", "maxRange", cfg.rtxMaxRange, path), 24.0f, 128.0f);
+    cfg.rtxStylePreset = std::clamp(static_cast<int>(GetPrivateProfileIntA("RTX", "stylePreset", cfg.rtxStylePreset, path)), 0, VR_RTX_STYLE_COUNT - 1);
+    cfg.rtxClearcoat = std::clamp(ReadIniFloat("RTX", "clearcoat", cfg.rtxClearcoat, path), 0.0f, 1.5f);
+    cfg.rtxRoadSheen = std::clamp(ReadIniFloat("RTX", "roadSheen", cfg.rtxRoadSheen, path), 0.0f, 1.5f);
+    cfg.rtxWetAsphalt = std::clamp(ReadIniFloat("RTX", "wetAsphalt", cfg.rtxWetAsphalt, path), 0.0f, 1.5f);
+    cfg.rtxLocalSpec = std::clamp(ReadIniFloat("RTX", "localSpec", cfg.rtxLocalSpec, path), 0.0f, 2.0f);
+    cfg.rtxFoliageGlow = std::clamp(ReadIniFloat("RTX", "foliageGlow", cfg.rtxFoliageGlow, path), 0.0f, 1.5f);
+    cfg.rtxAtmoGlow = std::clamp(ReadIniFloat("RTX", "atmoGlow", cfg.rtxAtmoGlow, path), 0.0f, 1.5f);
+
     InitDefaultKeybinds(cfg.keybinds);
     for (int i = 0; i < HK_COUNT; ++i) {
         char defBuf[32] = {};
@@ -1445,6 +1613,10 @@ inline void LoadVRConfig() {
     GetCarShadowDistScaleAtomic().store(std::clamp(cfg.carShadowDistScale, 1.0f, 4.0f), std::memory_order_relaxed);
     GetActivePresetAtomic().store(cfg.presetIndex, std::memory_order_relaxed);
     GetStereoMethodAtomic().store(std::clamp(cfg.stereoMethod, 0, VR_STEREO_COUNT - 1), std::memory_order_relaxed);
+    GetTmvsEnabledAtomic().store(cfg.tmvsEnabled, std::memory_order_relaxed);
+    GetEnableControllersAtomic().store(cfg.enableControllers, std::memory_order_relaxed);
+    GetReuseDualEyePssmAtomic().store(cfg.reuseDualEyePssm, std::memory_order_relaxed);
+    GetRtxModeAtomic().store(std::clamp(cfg.rtxMode, 0, VR_RTX_COUNT - 1), std::memory_order_relaxed);
 
     LOG("Loaded VR config from %s (mode=%d, preset=%d, off=(%.2f,%.2f,%.2f), horizon=%.2f, nativeRes=%d@%.2fx, ctrl=%d, menuCombo=%d, hideRaceHud=%d, profiles=%zu)",
         path, cfg.forceMode, cfg.presetIndex, cfg.offsetX, cfg.offsetY, cfg.offsetZ, cfg.horizonLock,

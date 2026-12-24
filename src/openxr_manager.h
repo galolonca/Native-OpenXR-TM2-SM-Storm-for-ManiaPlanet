@@ -93,6 +93,9 @@ public:
     bool GetEyeRenderData(uint32_t& outEyeIdx, XrPosef& outPose, XrFovf& outFov,
                           XrVector3f& outHeadPos, XrVector3f& outRecenterPos, float& outRecenterYaw);
     void NotifyEyeRendered(uint32_t eyeIdx);
+    uint32_t GetCurrentTargetEye() const;
+    void BeginNonDualEyeTMVSFrame();
+    void FinishTMVSEyePass(int eyeIdx);
     bool ShouldUseDualEyeThisFrame() const;
     void BeginDualEyeFrame();
     bool WasDualEyeLeftWorldRendered() const;
@@ -282,6 +285,7 @@ private:
     void TriggerDelayedHapticCue(int hand, ULONGLONG delayMs, float amplitude, int durationMs, float freqHz = 0.0f);
     void FlushHaptics(bool inRace, bool inShootMania);
     void RefreshDetectedControllerProfile();
+    void UpdateMockHmdViews();
 
     bool BeginNextXRFrame();
     void EndXRFrameEmpty();
@@ -513,6 +517,7 @@ private:
 
     // Simultaneous Dual-Eye frame state + Stage 3 Upscaler & Depth cache
     ID3D11Texture2D* m_dualLeftTex = nullptr;
+    ID3D11RenderTargetView* m_dualLeftRTV = nullptr;
     ID3D11ShaderResourceView* m_dualLeftSRV = nullptr;
     uint32_t m_dualLeftW = 0;
     uint32_t m_dualLeftH = 0;
@@ -799,6 +804,7 @@ private:
     std::atomic<bool> m_initialized{ false };
     std::atomic<bool> m_stereoOverrideActive{ false };
     std::atomic<bool> m_sessionRunning{ false };
+    bool m_mockHmdMode = false;
     uint32_t m_getSystemFailCount = 0;
     uint32_t m_endFrameFailCount = 0;
     int m_lastLoggedVrMode = -1;

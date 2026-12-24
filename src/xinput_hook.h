@@ -27,4 +27,5 @@ namespace XInputHook {
     bool Install();
     void Uninstall();
     bool IsInstalled();
+    uint64_t GetLastSlot0PollMs();
 }

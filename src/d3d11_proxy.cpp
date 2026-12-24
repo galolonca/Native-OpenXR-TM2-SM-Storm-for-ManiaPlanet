@@ -1,4 +1,5 @@
 #include "d3d11_hook.h"
+#include "vr_autotest.h"
 #include "vr_config.h"
 #include "log.h"
 #include "MinHook.h"
@@ -147,6 +148,7 @@ extern "C" void* ResolveRealD3D11Proc(size_t index) {
 
 static bool ShouldForceWindowedSwapChain() {
     if (!D3D11Hook::IsGameProcess()) return false;
+    if (VRAutotest::IsActive()) return true;
     std::lock_guard<std::mutex> lock(GetVRConfigMutex());
     return GetVRConfig().nativeVrResolution;
 }
@@ -162,7 +164,18 @@ static HRESULT WINAPI Hooked_CreateSwapChain(IDXGIFactory* pFactory, IUnknown* p
             pDesc ? pDesc->BufferDesc.Width : 0,
             pDesc ? pDesc->BufferDesc.Height : 0,
             pDesc ? (pDesc->Windowed ? 1 : 0) : -1);
-        if (pDesc && !pDesc->Windowed && ShouldForceWindowedSwapChain()) {
+        if (pDesc && VRAutotest::IsActive()) {
+            patchedDesc = *pDesc;
+            patchedDesc.Windowed = TRUE;
+            uint32_t ow = 0, oh = 0;
+            if (VRAutotest::GetOverrideSwapChainSize(ow, oh)) {
+                patchedDesc.BufferDesc.Width = ow;
+                patchedDesc.BufferDesc.Height = oh;
+            }
+            effectiveDesc = &patchedDesc;
+            LOG("AUTOTEST: Forcing windowed swapchain %ux%u in CreateSwapChain",
+                patchedDesc.BufferDesc.Width, patchedDesc.BufferDesc.Height);
+        } else if (pDesc && !pDesc->Windowed && ShouldForceWindowedSwapChain()) {
             patchedDesc = *pDesc;
             patchedDesc.Windowed = TRUE;
             effectiveDesc = &patchedDesc;
@@ -181,6 +194,8 @@ static HRESULT WINAPI Hooked_CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUn
                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                                     IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     const bool inOpenXR = D3D11Hook::IsInOpenXRCall();
+    DXGI_SWAP_CHAIN_DESC1 patchedDesc1{};
+    const DXGI_SWAP_CHAIN_DESC1* effectiveDesc1 = pDesc;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC patchedFsDesc{};
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* effectiveFsDesc = pFullscreenDesc;
     if (!inOpenXR) {
@@ -189,7 +204,23 @@ static HRESULT WINAPI Hooked_CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUn
             pDesc ? pDesc->Width : 0,
             pDesc ? pDesc->Height : 0,
             pFullscreenDesc ? (pFullscreenDesc->Windowed ? 1 : 0) : 1);
-        if (pFullscreenDesc && !pFullscreenDesc->Windowed && ShouldForceWindowedSwapChain()) {
+        if (VRAutotest::IsActive()) {
+            if (pFullscreenDesc) {
+                patchedFsDesc = *pFullscreenDesc;
+                patchedFsDesc.Windowed = TRUE;
+                effectiveFsDesc = &patchedFsDesc;
+            }
+            uint32_t ow = 0, oh = 0;
+            if (pDesc && VRAutotest::GetOverrideSwapChainSize(ow, oh)) {
+                patchedDesc1 = *pDesc;
+                patchedDesc1.Width = ow;
+                patchedDesc1.Height = oh;
+                effectiveDesc1 = &patchedDesc1;
+            }
+            LOG("AUTOTEST: Forcing windowed swapchain %ux%u in CreateSwapChainForHwnd",
+                effectiveDesc1 ? effectiveDesc1->Width : 0,
+                effectiveDesc1 ? effectiveDesc1->Height : 0);
+        } else if (pFullscreenDesc && !pFullscreenDesc->Windowed && ShouldForceWindowedSwapChain()) {
             patchedFsDesc = *pFullscreenDesc;
             patchedFsDesc.Windowed = TRUE;
             effectiveFsDesc = &patchedFsDesc;
@@ -197,7 +228,7 @@ static HRESULT WINAPI Hooked_CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUn
         }
     }
     HRESULT hr = g_originalCreateSwapChainForHwnd(
-        pFactory, pDevice, hWnd, pDesc, effectiveFsDesc, pRestrictToOutput, ppSwapChain);
+        pFactory, pDevice, hWnd, effectiveDesc1, effectiveFsDesc, pRestrictToOutput, ppSwapChain);
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !inOpenXR) {
         D3D11Hook::OnSwapChainCreated(*ppSwapChain);
     }
@@ -308,7 +339,18 @@ HRESULT WINAPI Proxy_D3D11CreateDeviceAndSwapChain(
 
     DXGI_SWAP_CHAIN_DESC patchedDesc{};
     const DXGI_SWAP_CHAIN_DESC* effectiveDesc = pSwapChainDesc;
-    if (!D3D11Hook::IsInOpenXRCall() && pSwapChainDesc && !pSwapChainDesc->Windowed && ShouldForceWindowedSwapChain()) {
+    if (!D3D11Hook::IsInOpenXRCall() && pSwapChainDesc && VRAutotest::IsActive()) {
+        patchedDesc = *pSwapChainDesc;
+        patchedDesc.Windowed = TRUE;
+        uint32_t ow = 0, oh = 0;
+        if (VRAutotest::GetOverrideSwapChainSize(ow, oh)) {
+            patchedDesc.BufferDesc.Width = ow;
+            patchedDesc.BufferDesc.Height = oh;
+        }
+        effectiveDesc = &patchedDesc;
+        LOG("AUTOTEST: Forcing windowed swapchain %ux%u in D3D11CreateDeviceAndSwapChain",
+            patchedDesc.BufferDesc.Width, patchedDesc.BufferDesc.Height);
+    } else if (!D3D11Hook::IsInOpenXRCall() && pSwapChainDesc && !pSwapChainDesc->Windowed && ShouldForceWindowedSwapChain()) {
         patchedDesc = *pSwapChainDesc;
         patchedDesc.Windowed = TRUE;
         effectiveDesc = &patchedDesc;

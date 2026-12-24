@@ -98,6 +98,7 @@ private:
 
     mutable std::mutex m_uiMutex;
     int m_page = 0;              // Unified sidebar SettingsPage index (0 = Quick Start)
+    int m_shaderSubTab = 0;      // 0=Overview/Engine, 1=Lighting/RTX, 2=Sky/Weather/Water, 3=Color/[EXP]
     int m_scrollY = 0;
     int m_maxScrollY = 0;
     ULONGLONG m_lastScrollQpcMs = 0;

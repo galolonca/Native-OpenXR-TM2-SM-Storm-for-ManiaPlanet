@@ -578,6 +578,7 @@ std::atomic<float>    g_lastWorldCamX{ 0.0f };
 std::atomic<float>    g_lastWorldCamY{ 0.0f };
 std::atomic<float>    g_lastWorldCamZ{ 0.0f };
 std::atomic<bool>     g_lastWorldCamValid{ false };
+std::atomic<uintptr_t> g_currentRootMapPtr{ 0 };
 std::atomic<bool>     g_loggedPssmNative{ false };
 
 std::atomic<bool>  g_installed{ false };
@@ -854,6 +855,8 @@ struct PssmRestoreEntry {
     float origSkipStaticScale = 0.0f;
 };
 static thread_local bool t_inPssmRender = false;
+static thread_local void* t_dualEyePssmVp = nullptr;
+static std::atomic<bool> g_loggedDualEyePssmReuse{ false };
 static thread_local PssmRestoreEntry t_pssmRestores[4] = {};
 static thread_local int t_pssmRestoreCount = 0;
 
@@ -1507,6 +1510,7 @@ bool SafeReadModeComponents(void* app,
             hasLoadedTitle = true;
         }
         void* rootMap = *reinterpret_cast<void* const*>(base + OFF_APP_ROOT_MAP);
+        g_currentRootMapPtr.store(reinterpret_cast<uintptr_t>(rootMap), std::memory_order_relaxed);
         if (reinterpret_cast<uintptr_t>(rootMap) > 0x10000) {
             const char* mapBase = static_cast<const char*>(rootMap);
             hasMap = true;
@@ -2028,6 +2032,7 @@ bool SafeReadRaceHudPtrs(void* app, uintptr_t exeBase, uintptr_t exeSize,
         const char* appB = static_cast<const char*>(app);
         uint32_t activeMenus = *reinterpret_cast<const uint32_t*>(appB + OFF_APP_ACTIVE_MENUS_COUNT);
         void* rootMap = *reinterpret_cast<void* const*>(appB + OFF_APP_ROOT_MAP);
+        g_currentRootMapPtr.store(reinterpret_cast<uintptr_t>(rootMap), std::memory_order_relaxed);
         void* pg = *reinterpret_cast<void* const*>(appB + OFF_APP_CURRENT_PLAYGROUND);
         if (!HasExeVtable(pg, exeBase, exeEnd)) return false;
 
@@ -5604,7 +5609,15 @@ void __fastcall Hooked_RenderOverlaysInner(void* vp, void* rect, uint32_t layerA
         if (!OpenXRManager::Get().IsDualEyeLeftCaptured()) {
             OpenXRManager::Get().CaptureDualEyeLeftFromBackBuffer();
         }
+        if (!OpenXRManager::Get().IsDualEyeLeftCaptured()) {
+            OpenXRManager::Get().FinishTMVSEyePass(0);
+        }
         return;
+    }
+
+    if (layerAfter3D == 1 && prevDepth == 0 && !t_rearMirrorPass) {
+        OpenXRManager::Get().FinishTMVSEyePass(
+            t_dualEyeActive ? t_dualEyePass : static_cast<int>(OpenXRManager::Get().GetCurrentTargetEye()));
     }
 
     if (layerAfter3D == 1 && prevDepth == 0 && !GameHooks::IsInRace() &&
@@ -6708,11 +6721,24 @@ int __fastcall Hooked_MeshGetMousePosNDC(void* helper, float* outNdc) {
 }
 
 void __fastcall Hooked_RenderPssmCascades(void* vp, void* lightList, void* cam) {
+    const bool reusePssm = t_dualEyeActive && !t_rearMirrorPass &&
+                           GetReuseDualEyePssmAtomic().load(std::memory_order_relaxed);
+    if (reusePssm && t_dualEyePass == 1 && vp != nullptr && vp == t_dualEyePssmVp) {
+        if (!g_loggedDualEyePssmReuse.exchange(true, std::memory_order_relaxed)) {
+            LOG("Native Dual-Eye PSSM shadow cascade reuse active (skipping redundant right-eye shadow pass)");
+        }
+        return;
+    }
+
     const bool prevIn = t_inPssmRender;
     const int baseCount = t_pssmRestoreCount;
     t_inPssmRender = true;
 
     g_origRenderPssmCascades(vp, lightList, cam);
+
+    if (reusePssm && t_dualEyePass == 0 && vp != nullptr) {
+        t_dualEyePssmVp = vp;
+    }
 
     for (int i = t_pssmRestoreCount - 1; i >= baseCount; --i) {
         const PssmRestoreEntry& e = t_pssmRestores[i];
@@ -6784,30 +6810,35 @@ void __fastcall Hooked_RenderFrame(void* vp) {
     const bool prevDual = t_dualEyeActive;
     const int prevPass = t_dualEyePass;
     const bool prevMirror = t_rearMirrorPass;
+    void* const prevPssmVp = t_dualEyePssmVp;
     struct RenderFrameGuard {
         int& depthRef;
         bool& dualRef;
         int& passRef;
         bool& mirRef;
+        void*& pssmVpRef;
         int prevD;
         bool prevA;
         int prevP;
         bool prevM;
+        void* prevPV;
         ~RenderFrameGuard() {
             depthRef = prevD;
             dualRef = prevA;
             passRef = prevP;
             mirRef = prevM;
+            pssmVpRef = prevPV;
             if (!prevM) {
                 g_rearMirrorPassActive.store(false, std::memory_order_release);
             }
         }
-    } guard{ t_renderFrameDepth, t_dualEyeActive, t_dualEyePass, t_rearMirrorPass,
-             prevDepth, prevDual, prevPass, prevMirror };
+    } guard{ t_renderFrameDepth, t_dualEyeActive, t_dualEyePass, t_rearMirrorPass, t_dualEyePssmVp,
+             prevDepth, prevDual, prevPass, prevMirror, prevPssmVp };
     t_renderFrameDepth = prevDepth + 1;
 
     bool enableDual = false;
     bool wantMirror = false;
+    bool isMainViewport = false;
     if (prevDepth == 0 && vp != nullptr) {
         void* rs = nullptr;
         uint32_t face = 6;
@@ -6816,6 +6847,7 @@ void __fastcall Hooked_RenderFrame(void* vp) {
             (!SafeReadU32(static_cast<const char*>(rs) + OFF_RS_CUBEMAP_FACE, &face) || face >= 6) &&
             SafeReadPtr(static_cast<const char*>(vp) + OFF_VP_OFFSCREEN_CAM, &offscreenCam) &&
             offscreenCam == nullptr) {
+            isMainViewport = true;
             enableDual = OpenXRManager::Get().ShouldUseDualEyeThisFrame();
             if (!prevMirror && GameHooks::IsInRace() && !GameHooks::IsTabletopDioramaActive() &&
                 OpenXRManager::Get().ShouldRenderRearMirrorThisFrame()) {
@@ -6838,10 +6870,15 @@ void __fastcall Hooked_RenderFrame(void* vp) {
     if (enableDual) {
         t_dualEyeActive = true;
         t_dualEyePass = 0;
+        t_dualEyePssmVp = nullptr;
         OpenXRManager::Get().BeginDualEyeFrame();
     } else if (prevDepth == 0) {
         t_dualEyeActive = false;
         t_dualEyePass = 0;
+        t_dualEyePssmVp = nullptr;
+        if (isMainViewport) {
+            OpenXRManager::Get().BeginNonDualEyeTMVSFrame();
+        }
     }
 
     g_origRenderFrame(vp);
@@ -7806,6 +7843,10 @@ bool GetLastCameraWorldPos(float outPos[3]) {
     outPos[1] = g_lastWorldCamY.load(std::memory_order_relaxed);
     outPos[2] = g_lastWorldCamZ.load(std::memory_order_relaxed);
     return std::isfinite(outPos[0]) && std::isfinite(outPos[1]) && std::isfinite(outPos[2]);
+}
+
+uintptr_t GetCurrentRootMapPtr() {
+    return g_currentRootMapPtr.load(std::memory_order_relaxed);
 }
 
 bool IsDualEyeHookReady() {

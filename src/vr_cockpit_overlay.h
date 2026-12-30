@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include "game_hooks.h"
 #include "vr_config.h"
@@ -30,6 +31,9 @@ class VRCockpitOverlay {
 public:
     static constexpr uint32_t kWidth = 512;
     static constexpr uint32_t kHeight = 256;
+    static constexpr uint32_t kChatW = 768;
+    static constexpr uint32_t kChatH = 416;
+    static constexpr uint32_t kSmHitSize = 384;
     static constexpr int kSlotCount = HUD_PANEL_COUNT + 2; // 0..HUD_PANEL_COUNT-1 = Race HUD, +0 = Editor hints, +1 = Perf monitor
 
     static VRCockpitOverlay& Get();
@@ -64,6 +68,17 @@ public:
                             float bgOpacity = 0.88f,
                             bool minimalStyle = false);
 
+    bool RenderChatPanelToRTV(ID3D11RenderTargetView* targetRTV,
+                              uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                              const VRChatSnapshot& chat,
+                              bool ru, bool repositioning,
+                              float opacity, float fadeAlpha);
+
+    bool RenderSmHitIndicatorToRTV(ID3D11RenderTargetView* targetRTV,
+                                   uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                   const ShootManiaHudData& smHud,
+                                   uint64_t nowMs);
+
 private:
     VRCockpitOverlay() = default;
     ~VRCockpitOverlay() { Shutdown(); }
@@ -88,6 +103,7 @@ private:
                                  bool repositioning,
                                  float bgOpacity, bool minimalStyle);
     void BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH, bool targetIsSrgb);
+    void BlitSrvToRTV(ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH);
 
     std::mutex m_mutex;
     ID3D11Device* m_device = nullptr;
@@ -127,6 +143,27 @@ private:
     HFONT m_fontTitle = nullptr;
     HFONT m_fontRow = nullptr;
     HFONT m_fontSmall = nullptr;
+
+    // Dedicated Custom 3D Chat HUD target & DIB
+    ID3D11Texture2D* m_chatTex = nullptr;
+    ID3D11ShaderResourceView* m_chatSrvSrgb = nullptr;
+    ID3D11ShaderResourceView* m_chatSrvUnorm = nullptr;
+    HDC m_chatDC = nullptr;
+    HBITMAP m_chatBmp = nullptr;
+    HGDIOBJ m_chatOldBmp = nullptr;
+    void* m_chatPixels = nullptr;
+    HFONT m_chatFont = nullptr;
+    uint32_t m_chatLastSeq = 0xFFFFFFFFu;
+    bool m_chatLastRepos = false;
+    bool m_chatLastRu = false;
+    int m_chatLastOpacityPct = -1;
+    int m_chatLastFadePct = -1;
+
+    // Dedicated ShootMania 3D Hit / Damage Direction target & pixel buffer
+    ID3D11Texture2D* m_smHitTex = nullptr;
+    ID3D11ShaderResourceView* m_smHitSrvSrgb = nullptr;
+    ID3D11ShaderResourceView* m_smHitSrvUnorm = nullptr;
+    std::vector<uint32_t> m_smHitPixels;
 
     float m_observedMaxRpm = 9000.0f;
 };

@@ -111,6 +111,7 @@ enum WidgetAction : int {
     ACT_OFFSET_Y,
     ACT_OFFSET_Z,
     ACT_HORIZON_STEP,
+    ACT_TOGGLE_ADAPTIVE_HORIZON,
     ACT_TOGGLE_GLASS,
     ACT_TOGGLE_COCKPIT_EXP_FIX,
     ACT_COCKPIT_EXP_BIAS,
@@ -171,10 +172,16 @@ enum WidgetAction : int {
     ACT_TOGGLE_REUSE_PSSM,
     ACT_MIRROR_MODE,
     ACT_MIRROR_ZOOM,
+    ACT_TOGGLE_MIRROR_CROP,
+    ACT_TOGGLE_HIDE_MENU_MIRROR,
+    ACT_SCREEN_CURVE_STEP,
     ACT_TOGGLE_HUD_LOCK,
     ACT_HUD_DIST,
     ACT_HUD_WIDTH,
     ACT_HUD_HEIGHT,
+    ACT_HUD_2D_OPACITY_STEP,
+    ACT_STEER_NONLIN_STEP,
+    ACT_STEER_CAP_STEP,
     ACT_EDITOR_UI_MODE,
     ACT_PAINTER_UI_MODE,
     ACT_TOGGLE_CTRL_MENU_SHOW,
@@ -353,7 +360,38 @@ enum WidgetAction : int {
     ACT_RTX_WET_ASPHALT,
     ACT_RTX_LOCAL_SPEC,
     ACT_RTX_FOLIAGE_GLOW,
-    ACT_RTX_ATMO_GLOW
+    ACT_RTX_ATMO_GLOW,
+    ACT_RTX_WATER_REFL,
+
+    // Stage 3: Quick Setup, Per-Mode Lighting, Chat HUD, SM Hit, Photo Mode, MR Passthrough
+    ACT_QUICK_AUTO_SETUP,
+    ACT_QUICK_DISMISS_ONBOARD,
+    ACT_TOGGLE_RANDOM_LOOK,
+    ACT_SHUFFLE_LOOK_NOW,
+    ACT_CLEAR_MODE_LOOK,
+    ACT_TOGGLE_CHAT_HUD,
+    ACT_TOGGLE_CHAT_AUTOFADE,
+    ACT_CHAT_FADE_SEC,
+    ACT_CHAT_OPACITY,
+    ACT_CHAT_WIDTH,
+    ACT_PLACE_CHAT_HUD,
+    ACT_RESET_CHAT_POSE,
+    ACT_CTRL_PEEK_HUD_STEP,
+    ACT_SM_TOGGLE_HIT_INDICATOR,
+    ACT_PHOTO_TOGGLE_FREE_CAM,
+    ACT_PHOTO_RESET_CAM,
+    ACT_PHOTO_PAUSE_TOGGLE,
+    ACT_PHOTO_QUICK_SKY,
+    ACT_PHOTO_CAPTURE_PNG,
+    ACT_TOGGLE_MR_PASSTHROUGH,
+    ACT_TOGGLE_MR_PT_COCKPIT,
+    ACT_PLACE_MR_PASSTHROUGH,
+    ACT_MR_PT_WIDTH,
+    ACT_MR_PT_HEIGHT,
+    ACT_MR_PT_FEATHER,
+    ACT_MR_PT_OPACITY,
+    ACT_RESET_MR_PT_POSE,
+    ACT_CTRL_PASSTHROUGH_STEP
 };
 
 bool IsRepeatableAction(int action) {
@@ -382,6 +420,7 @@ bool IsRepeatableAction(int action) {
         case ACT_FFB_IMPACT_GAIN:
         case ACT_FFB_SHIFT_TURBO_GAIN:
         case ACT_MIRROR_ZOOM:
+        case ACT_SCREEN_CURVE_STEP:
         case ACT_CAS_SHARPEN:
         case ACT_FOV_CROP:
         case ACT_GFORCE_HEAD:
@@ -394,7 +433,10 @@ bool IsRepeatableAction(int action) {
         case ACT_HUD_DIST:
         case ACT_HUD_WIDTH:
         case ACT_HUD_HEIGHT:
+        case ACT_HUD_2D_OPACITY_STEP:
         case ACT_DEADZONE_STEP:
+        case ACT_STEER_NONLIN_STEP:
+        case ACT_STEER_CAP_STEP:
         case ACT_MAP_SCALE_STEP:
         case ACT_SM_TURN_SPEED_STEP:
         case ACT_SM_RECOIL_STRENGTH:
@@ -445,6 +487,13 @@ bool IsRepeatableAction(int action) {
         case ACT_TMVS_EXP_CA_STR:
         case ACT_TMVS_EXP_VIG_STR:
         case ACT_TMVS_EXP_GRAIN_STR:
+        case ACT_CHAT_FADE_SEC:
+        case ACT_CHAT_OPACITY:
+        case ACT_CHAT_WIDTH:
+        case ACT_MR_PT_WIDTH:
+        case ACT_MR_PT_HEIGHT:
+        case ACT_MR_PT_FEATHER:
+        case ACT_MR_PT_OPACITY:
             return true;
         default:
             return false;
@@ -632,10 +681,11 @@ const wchar_t* GetVignetteLoc(int mode, bool ru) {
 
 const wchar_t* GetMirrorModeLoc(int mode, bool ru) {
     switch (std::clamp(mode, 0, VR_MIRROR_COUNT - 1)) {
-        case VR_MIRROR_STABILIZED: return ru ? L"Стабильный"   : L"Stabilized";
-        case VR_MIRROR_SINGLE_EYE: return ru ? L"Один глаз"    : L"Single Eye";
-        case VR_MIRROR_RAW:        return ru ? L"Сырой (AER)"  : L"Raw (AER)";
-        default:                   return ru ? L"Выключен"     : L"Off (Black)";
+        case VR_MIRROR_STABILIZED: return ru ? L"Стабильный"    : L"Stabilized";
+        case VR_MIRROR_SINGLE_EYE: return ru ? L"Один глаз"     : L"Single Eye";
+        case VR_MIRROR_RAW:        return ru ? L"Сырой (AER)"   : L"Raw (AER)";
+        case VR_MIRROR_CINEMA:     return ru ? L"Кино (YouTube)" : L"Cinema (YouTube)";
+        default:                   return ru ? L"Выключен"      : L"Off (Black)";
     }
 }
 
@@ -771,6 +821,8 @@ const wchar_t* GetHotkeyLabelLoc(int action, bool ru) {
         case HK_SEAT_FWD:          return ru ? L"Камера вперёд (Z+)"        : L"Seat Forward (Z+)";
         case HK_SEAT_BACK:         return ru ? L"Камера назад (Z-)"         : L"Seat Back (Z-)";
         case HK_SEAT_RESET:        return ru ? L"Сброс смещения X/Y/Z"      : L"Reset Seat Offset";
+        case HK_PEEK_HUD:          return ru ? L"Выглянуть на HUD/чат (удерж.)" : L"Peek HUD & Chat (Hold)";
+        case HK_TAKE_PHOTO:        return ru ? L"Сделать чистое фото (PNG)"   : L"Take Clean Photo (PNG)";
         default:                   return L"";
     }
 }
@@ -1281,6 +1333,14 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
 
     bool ru = false;
     std::wstring savedNote;
+    bool postSaveModeLook = false;
+    bool postRandomLook = false;
+    bool postClearModeLook = false;
+    int  postQuickPhotoSky = -1;
+    bool postApplyQuickStylePair = false;
+    int  postQuickStyleVal = VR_RTX_STYLE_PHOTOREAL;
+    bool postPushRtx = false;
+    VRRtxSettings postRtxSettings{};
     {
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         VRConfig& cfg = GetVRConfig();
@@ -1443,6 +1503,18 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 cfg.horizonLock = std::clamp(std::roundf((cfg.horizonLock + param * 0.05f) * 100.0f) / 100.0f, 0.0f, 1.0f);
                 SyncActiveProfileFromConfigUnlocked(cfg);
                 SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_TOGGLE_ADAPTIVE_HORIZON: {
+                cfg.adaptiveHorizon = !cfg.adaptiveHorizon;
+                if (cfg.adaptiveHorizon && cfg.horizonLock < 0.05f) {
+                    cfg.horizonLock = 0.65f;
+                    SyncActiveProfileFromConfigUnlocked(cfg);
+                }
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.adaptiveHorizon
+                    ? (ru ? L"Адаптивный горизонт: ВКЛ" : L"Adaptive Horizon: ON")
+                    : (ru ? L"Адаптивный горизонт: ВЫКЛ" : L"Adaptive Horizon: OFF");
                 break;
             }
             case ACT_TOGGLE_GLASS: {
@@ -1618,6 +1690,42 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
             }
             case ACT_MIRROR_ZOOM: {
                 cfg.desktopMirrorZoom = std::clamp(std::roundf((cfg.desktopMirrorZoom + param * 0.05f) * 100.0f) / 100.0f, 1.00f, 1.40f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_TOGGLE_MIRROR_CROP: {
+                cfg.desktopMirrorCrop16x9 = !cfg.desktopMirrorCrop16x9;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.desktopMirrorCrop16x9
+                    ? (ru ? L"Кроп зеркала 16:9: ВКЛ" : L"Mirror 16:9 Crop: ON")
+                    : (ru ? L"Кроп зеркала 16:9: ВЫКЛ" : L"Mirror 16:9 Crop: OFF");
+                break;
+            }
+            case ACT_TOGGLE_HIDE_MENU_MIRROR: {
+                cfg.hideMenuOnMirror = !cfg.hideMenuOnMirror;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.hideMenuOnMirror
+                    ? (ru ? L"Меню VR скрыто на мониторе" : L"VR menu hidden on monitor")
+                    : (ru ? L"Меню VR видно на мониторе" : L"VR menu visible on monitor");
+                break;
+            }
+            case ACT_SCREEN_CURVE_STEP: {
+                cfg.screenCurveDeg = std::clamp(std::roundf(cfg.screenCurveDeg + param * 5.0f), 0.0f, 70.0f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_HUD_2D_OPACITY_STEP: {
+                cfg.hud2dOpacity = std::clamp(std::roundf((cfg.hud2dOpacity + param * 0.05f) * 100.0f) / 100.0f, 0.20f, 1.00f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_STEER_NONLIN_STEP: {
+                cfg.steerNonLinearity = std::clamp(std::roundf((cfg.steerNonLinearity + param * 0.10f) * 100.0f) / 100.0f, 1.00f, 2.50f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_STEER_CAP_STEP: {
+                cfg.steerCap = std::clamp(std::roundf((cfg.steerCap + param * 0.05f) * 100.0f) / 100.0f, 0.20f, 1.00f);
                 SaveVRConfigUnlocked(cfg);
                 break;
             }
@@ -2301,6 +2409,7 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 wchar_t msg[128] = {};
                 swprintf_s(msg, ru ? L"Пресет TMVS: %ls" : L"TMVS Preset: %ls", pn.c_str());
                 savedNote = msg;
+                if (!cfg.randomLookMode) postSaveModeLook = true;
                 break;
             }
             case ACT_TMVS_INTENSITY_STEP: {
@@ -2383,29 +2492,29 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
             case ACT_TMVS_GOD_RAYS:      TMVSBridge::AdjustFloatSetting("GodRays", param * 0.1f, 0.0f, 2.0f); break;
             case ACT_TMVS_HEADLIGHTS:    TMVSBridge::AdjustFloatSetting("CarHeadlights", param * 0.1f, 0.0f, 1.0f); break;
             case ACT_TMVS_NEON_TRAIL:    TMVSBridge::AdjustFloatSetting("NeonTrail", param * 0.2f, 0.0f, 3.0f); break;
-            case ACT_TMVS_SKY_MODE:      TMVSBridge::StepIntSetting("SkyMode", param >= 0 ? 1 : -1, 0, 5, true); break;
-            case ACT_TMVS_GAME_NIGHT:    TMVSBridge::ToggleBoolSetting("GameNight"); break;
-            case ACT_TMVS_NIGHT_DEPTH:   TMVSBridge::AdjustFloatSetting("NightDepth", param * 0.05f, 0.0f, 1.0f); break;
+            case ACT_TMVS_SKY_MODE:      TMVSBridge::StepIntSetting("SkyMode", param >= 0 ? 1 : -1, 0, 5, true); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_GAME_NIGHT:    TMVSBridge::ToggleBoolSetting("GameNight"); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_NIGHT_DEPTH:   TMVSBridge::AdjustFloatSetting("NightDepth", param * 0.05f, 0.0f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
             case ACT_TMVS_ENGINE_MOON:   TMVSBridge::StepIntSetting("EngineMoon", param >= 0 ? 1 : -1, 0, 2, true); break;
             case ACT_TMVS_BH_MOON:       TMVSBridge::AdjustOptionFloat("BlackHoleMoon", param * 0.1f, 0.25f, 2.0f); break;
-            case ACT_TMVS_SKY_BRIGHT:    TMVSBridge::AdjustFloatSetting("SkyBrightness", param * 0.1f, 0.2f, 3.0f); break;
-            case ACT_TMVS_SKY_ROT:       TMVSBridge::AdjustFloatSetting("SkyRotation", param * 15.0f, 0.0f, 360.0f); break;
-            case ACT_TMVS_FOG:           TMVSBridge::AdjustFloatSetting("FogDensity", param * 0.1f, 0.0f, 6.0f); break;
-            case ACT_TMVS_RAIN:          TMVSBridge::AdjustFloatSetting("Rain", param * 0.1f, 0.0f, 2.0f); break;
-            case ACT_TMVS_SNOW:          TMVSBridge::AdjustFloatSetting("Snow", param * 0.1f, 0.0f, 2.0f); break;
-            case ACT_TMVS_SNOW_COVER:    TMVSBridge::AdjustFloatSetting("SnowCover", param * 0.1f, 0.0f, 1.0f); break;
-            case ACT_TMVS_WETNESS:       TMVSBridge::AdjustFloatSetting("Wetness", param * 0.1f, 0.0f, 1.0f); break;
-            case ACT_TMVS_LIGHTNING:     TMVSBridge::AdjustFloatSetting("Lightning", param * 0.1f, 0.0f, 1.0f); break;
+            case ACT_TMVS_SKY_BRIGHT:    TMVSBridge::AdjustFloatSetting("SkyBrightness", param * 0.1f, 0.2f, 3.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_SKY_ROT:       TMVSBridge::AdjustFloatSetting("SkyRotation", param * 15.0f, 0.0f, 360.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_FOG:           TMVSBridge::AdjustFloatSetting("FogDensity", param * 0.1f, 0.0f, 6.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_RAIN:          TMVSBridge::AdjustFloatSetting("Rain", param * 0.1f, 0.0f, 2.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_SNOW:          TMVSBridge::AdjustFloatSetting("Snow", param * 0.1f, 0.0f, 2.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_SNOW_COVER:    TMVSBridge::AdjustFloatSetting("SnowCover", param * 0.1f, 0.0f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_WETNESS:       TMVSBridge::AdjustFloatSetting("Wetness", param * 0.1f, 0.0f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_LIGHTNING:     TMVSBridge::AdjustFloatSetting("Lightning", param * 0.1f, 0.0f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
             case ACT_TMVS_SPRAY:         TMVSBridge::AdjustFloatSetting("Spray", param * 0.1f, 0.0f, 1.0f); break;
             case ACT_TMVS_WEATHER_SOUND: TMVSBridge::AdjustFloatSetting("WeatherSound", param * 0.1f, 0.0f, 1.0f); break;
             case ACT_TMVS_WATER_CLARITY: TMVSBridge::AdjustFloatSetting("WaterClarity", param * 0.1f, 0.0f, 1.0f); break;
             case ACT_TMVS_WATER_LOOK:    TMVSBridge::StepIntSetting("WaterLook", param >= 0 ? 1 : -1, 0, 3, true); break;
-            case ACT_TMVS_EXPOSURE:      TMVSBridge::AdjustFloatSetting("Exposure", param * 0.1f, -2.0f, 2.0f); break;
-            case ACT_TMVS_CONTRAST:      TMVSBridge::AdjustFloatSetting("Contrast", param * 0.02f, 0.7f, 1.5f); break;
-            case ACT_TMVS_SATURATION:    TMVSBridge::AdjustFloatSetting("Saturation", param * 0.05f, 0.0f, 2.0f); break;
-            case ACT_TMVS_VIBRANCE:      TMVSBridge::AdjustFloatSetting("Vibrance", param * 0.05f, -0.5f, 1.0f); break;
-            case ACT_TMVS_TEMPERATURE:   TMVSBridge::AdjustFloatSetting("Temperature", param * 0.05f, -1.0f, 1.0f); break;
-            case ACT_TMVS_TONE_CURVE:    TMVSBridge::StepIntSetting("ToneCurve", param >= 0 ? 1 : -1, 0, 3, true); break;
+            case ACT_TMVS_EXPOSURE:      TMVSBridge::AdjustFloatSetting("Exposure", param * 0.1f, -2.0f, 2.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_CONTRAST:      TMVSBridge::AdjustFloatSetting("Contrast", param * 0.02f, 0.7f, 1.5f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_SATURATION:    TMVSBridge::AdjustFloatSetting("Saturation", param * 0.05f, 0.0f, 2.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_VIBRANCE:      TMVSBridge::AdjustFloatSetting("Vibrance", param * 0.05f, -0.5f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_TEMPERATURE:   TMVSBridge::AdjustFloatSetting("Temperature", param * 0.05f, -1.0f, 1.0f); if (!cfg.randomLookMode) postSaveModeLook = true; break;
+            case ACT_TMVS_TONE_CURVE:    TMVSBridge::StepIntSetting("ToneCurve", param >= 0 ? 1 : -1, 0, 3, true); if (!cfg.randomLookMode) postSaveModeLook = true; break;
             case ACT_TMVS_AA: {
                 cfg.tmvsSmaaQuality = ((cfg.tmvsSmaaQuality + (param >= 0 ? 1 : -1)) % 4 + 4) % 4;
                 SaveVRConfigUnlocked(cfg);
@@ -2506,7 +2615,8 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
             case ACT_RTX_WET_ASPHALT:
             case ACT_RTX_LOCAL_SPEC:
             case ACT_RTX_FOLIAGE_GLOW:
-            case ACT_RTX_ATMO_GLOW: {
+            case ACT_RTX_ATMO_GLOW:
+            case ACT_RTX_WATER_REFL: {
                 if (action == ACT_RTX_SET_MODE) {
                     cfg.rtxMode = std::clamp(param, 0, VR_RTX_COUNT - 1);
                     VRRtxStatus rtxSt{};
@@ -2554,6 +2664,7 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                     const int st = std::clamp(param, 0, static_cast<int>(VR_RTX_STYLE_CINEMATIC));
                     ApplyRtxStylePresetToConfigUnlocked(cfg, st);
                     TMVSBridge::ApplyVisualStyleTmvsPairing(st);
+                    if (!cfg.randomLookMode) postSaveModeLook = true;
                     if (st == VR_RTX_STYLE_CLASSIC) {
                         savedNote = ru ? L"Стиль: Классика (исходный RTX/Voxel, TMVS кривая)"
                                        : L"Style: Classic (baseline RTX/Voxel, TMVS curve)";
@@ -2582,6 +2693,11 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 } else if (action == ACT_RTX_ATMO_GLOW) {
                     cfg.rtxAtmoGlow = std::clamp(std::roundf((cfg.rtxAtmoGlow + param * 0.1f) * 100.0f) / 100.0f, 0.0f, 1.5f);
                     cfg.rtxStylePreset = VR_RTX_STYLE_CUSTOM;
+                } else if (action == ACT_RTX_WATER_REFL) {
+                    cfg.rtxWaterReflections = !cfg.rtxWaterReflections;
+                    savedNote = cfg.rtxWaterReflections
+                        ? (ru ? L"RT-отражения на воде (360°): ВКЛ" : L"360° RT Water Reflections: ON")
+                        : (ru ? L"RT-отражения на воде (360°): ВЫКЛ" : L"360° RT Water Reflections: OFF");
                 }
                 if (action != ACT_RTX_DEBUG_VIEW) {
                     SaveVRConfigUnlocked(cfg);
@@ -2602,11 +2718,261 @@ void VRSettingsUI::ExecuteWidgetActionLocked(int action, int param, bool& outNee
                 rs.localSpec = cfg.rtxLocalSpec;
                 rs.foliageGlow = cfg.rtxFoliageGlow;
                 rs.atmoGlow = cfg.rtxAtmoGlow;
+                rs.waterReflections = cfg.rtxWaterReflections;
                 TMVSBridge::UpdateRtxSettings(rs);
+                break;
+            }
+            case ACT_QUICK_AUTO_SETUP: {
+                VRRtxStatus rtxSt{};
+                VRRtx::GetStatus(rtxSt);
+                cfg.tmvsEnabled = true;
+                cfg.rtxMode = rtxSt.dxrSupported ? VR_RTX_DXR : VR_RTX_VOXEL;
+                cfg.rtxWaterReflections = true;
+                cfg.stereoMethod = VR_STEREO_DUAL_EYE;
+                cfg.nativeVrResolution = true;
+                cfg.vrResolutionScale = 1.00f;
+                cfg.quickSetupCompleted = true;
+                ApplyRtxStylePresetToConfigUnlocked(cfg, VR_RTX_STYLE_PHOTOREAL);
+                OpenXRManager::Get().ResetNativeResRuntimeOk();
+                SaveVRConfigUnlocked(cfg);
+                postApplyQuickStylePair = true;
+                postQuickStyleVal = VR_RTX_STYLE_PHOTOREAL;
+                postRtxSettings.mode = cfg.rtxMode;
+                postRtxSettings.quality = cfg.rtxQuality;
+                postRtxSettings.reflectQuality = cfg.rtxReflectQuality;
+                postRtxSettings.giStrength = cfg.rtxGiStrength;
+                postRtxSettings.reflectStrength = cfg.rtxReflectStrength;
+                postRtxSettings.shadowStrength = cfg.rtxShadowStrength;
+                postRtxSettings.maxRange = cfg.rtxMaxRange;
+                postRtxSettings.debugView = cfg.rtxDebugView;
+                postRtxSettings.stylePreset = cfg.rtxStylePreset;
+                postRtxSettings.clearcoat = cfg.rtxClearcoat;
+                postRtxSettings.roadSheen = cfg.rtxRoadSheen;
+                postRtxSettings.wetAsphalt = cfg.rtxWetAsphalt;
+                postRtxSettings.localSpec = cfg.rtxLocalSpec;
+                postRtxSettings.foliageGlow = cfg.rtxFoliageGlow;
+                postRtxSettings.atmoGlow = cfg.rtxAtmoGlow;
+                postRtxSettings.waterReflections = cfg.rtxWaterReflections;
+                postPushRtx = true;
+                savedNote = rtxSt.dxrSupported
+                    ? (ru ? L"Авто-настройка: Hardware RTX (DXR) + Фотореализм + Dual-Eye 1.0x"
+                          : L"Auto Setup: Hardware RTX (DXR) + Photoreal + Dual-Eye 1.0x")
+                    : (ru ? L"Авто-настройка: 3D Voxel GI (без RT) + Фотореализм + Dual-Eye 1.0x"
+                          : L"Auto Setup: 3D Voxel GI (non-RT) + Photoreal + Dual-Eye 1.0x");
+                break;
+            }
+            case ACT_QUICK_DISMISS_ONBOARD: {
+                cfg.quickSetupCompleted = true;
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_TOGGLE_RANDOM_LOOK: {
+                cfg.randomLookMode = !cfg.randomLookMode;
+                SaveVRConfigUnlocked(cfg);
+                if (cfg.randomLookMode) {
+                    postRandomLook = true;
+                    savedNote = ru ? L"Случайный свет/небо/погода: ВКЛ" : L"Random Lighting/Sky/Weather: ON";
+                } else {
+                    savedNote = ru ? L"Случайный свет: ВЫКЛ (ручной выбор по режиму)" : L"Random Lighting: OFF (per-mode saved)";
+                }
+                break;
+            }
+            case ACT_SHUFFLE_LOOK_NOW: {
+                postRandomLook = true;
+                savedNote = ru ? L"Подобран новый гармоничный свет и небо" : L"Applied a new random harmonious look";
+                break;
+            }
+            case ACT_CLEAR_MODE_LOOK: {
+                postClearModeLook = true;
+                savedNote = ru ? L"Сохранённый свет для этого режима сброшен" : L"Cleared saved lighting for current mode";
+                break;
+            }
+            case ACT_TOGGLE_CHAT_HUD: {
+                cfg.enableChatHud = !cfg.enableChatHud;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.enableChatHud
+                    ? (ru ? L"3D VR-чат: ВКЛ" : L"3D VR Chat HUD: ON")
+                    : (ru ? L"3D VR-чат: ВЫКЛ" : L"3D VR Chat HUD: OFF");
+                break;
+            }
+            case ACT_TOGGLE_CHAT_AUTOFADE: {
+                cfg.chatAutoFade = !cfg.chatAutoFade;
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_CHAT_FADE_SEC: {
+                cfg.chatFadeSec = std::clamp(std::roundf(cfg.chatFadeSec + param * 2.0f), 3.0f, 60.0f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_CHAT_OPACITY: {
+                cfg.chatOpacity = std::clamp(std::roundf((cfg.chatOpacity + param * 0.05f) * 100.0f) / 100.0f, 0.25f, 1.00f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_CHAT_WIDTH: {
+                cfg.chatPose.width = std::clamp(std::roundf((cfg.chatPose.width + param * 0.04f) * 100.0f) / 100.0f, 0.20f, 1.20f);
+                cfg.chatPose = ClampHudPanelPose(cfg.chatPose);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_PLACE_CHAT_HUD: {
+                if (!OpenXRManager::Get().IsInitialized() || (!GameHooks::IsInRace() && !GameHooks::IsInShootMania())) {
+                    savedNote = ru ? L"Зайдите в гонку или ShootMania, чтобы двигать чат рукой"
+                                   : L"Enter a race or ShootMania to grab & place Chat HUD";
+                } else {
+                    cfg.enableChatHud = true;
+                    SaveVRConfigUnlocked(cfg);
+                    outStartReposMode = REPOS_MODE_CHAT;
+                    m_open.store(false, std::memory_order_release);
+                    m_hoverWidgetId = -1;
+                    m_hoverTipWidgetId = -1;
+                    m_pressedWidgetId = -1;
+                    m_vrRepeatWidgetId = -1;
+                }
+                break;
+            }
+            case ACT_RESET_CHAT_POSE: {
+                cfg.chatPose = GetDefaultChatPose();
+                SaveVRConfigUnlocked(cfg);
+                savedNote = ru ? L"Позиция 3D-чата сброшена" : L"3D Chat HUD pose reset";
+                break;
+            }
+            case ACT_CTRL_PEEK_HUD_STEP: {
+                cfg.ctrlBindPeekHud = ((cfg.ctrlBindPeekHud + param) % VR_CTRL_BTN_COUNT + VR_CTRL_BTN_COUNT) % VR_CTRL_BTN_COUNT;
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_SM_TOGGLE_HIT_INDICATOR: {
+                cfg.smEnableHitIndicator = !cfg.smEnableHitIndicator;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.smEnableHitIndicator
+                    ? (ru ? L"3D-индикатор попаданий и хитмаркер: ВКЛ" : L"3D Damage Direction & Hitmarker: ON")
+                    : (ru ? L"3D-индикатор попаданий и хитмаркер: ВЫКЛ" : L"3D Damage Direction & Hitmarker: OFF");
+                break;
+            }
+            case ACT_PHOTO_TOGGLE_FREE_CAM: {
+                if (GameHooks::IsInstalled()) {
+                    GameHooks::TogglePhotoMode();
+                    savedNote = GameHooks::IsPhotoModeActive()
+                        ? (ru ? L"VR Фоторежим: ВКЛ (стик L — полёт, R — поворот, A — фото, B — пауза)"
+                              : L"VR Photo Mode: ON (L-stick fly, R-stick turn/elev, A photo, B pause)")
+                        : (ru ? L"VR Фоторежим: ВЫКЛ" : L"VR Photo Mode: OFF");
+                }
+                break;
+            }
+            case ACT_PHOTO_RESET_CAM: {
+                if (GameHooks::IsInstalled()) {
+                    GameHooks::ResetPhotoCamToCurrent();
+                    savedNote = ru ? L"Камера фоторежима сброшена к машине" : L"Photo camera reset to car";
+                }
+                break;
+            }
+            case ACT_PHOTO_PAUSE_TOGGLE: {
+                OpenXRManager::Get().SendReplayPauseToggle();
+                savedNote = ru ? L"Пауза/воспроизведение повтора (Space)" : L"Replay Pause/Resume (Space)";
+                break;
+            }
+            case ACT_PHOTO_QUICK_SKY: {
+                postQuickPhotoSky = param;
+                savedNote = ru ? L"Небо фоторежима переключено" : L"Photo Mode sky switched";
+                break;
+            }
+            case ACT_PHOTO_CAPTURE_PNG: {
+                OpenXRManager::Get().RequestCleanPhotoCapture();
+                savedNote = ru ? L"Захват чистого PNG в Изображения\\Trackmania2_VR_Photos..."
+                               : L"Capturing clean PNG to Pictures\\Trackmania2_VR_Photos...";
+                break;
+            }
+            case ACT_TOGGLE_MR_PASSTHROUGH: {
+                cfg.enableMrPassthrough = !cfg.enableMrPassthrough;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = cfg.enableMrPassthrough
+                    ? (ru ? L"[EXP] Окно MR Passthrough: ВКЛ" : L"[EXP] MR Passthrough Window: ON")
+                    : (ru ? L"[EXP] Окно MR Passthrough: ВЫКЛ" : L"[EXP] MR Passthrough Window: OFF");
+                break;
+            }
+            case ACT_TOGGLE_MR_PT_COCKPIT: {
+                cfg.mrPassthroughCockpitOnly = !cfg.mrPassthroughCockpitOnly;
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_PLACE_MR_PASSTHROUGH: {
+                if (!OpenXRManager::Get().IsInitialized()) {
+                    savedNote = ru ? L"Требуется активный VR-шлем (OpenXR)" : L"Requires active OpenXR headset";
+                } else {
+                    cfg.enableMrPassthrough = true;
+                    SaveVRConfigUnlocked(cfg);
+                    outStartReposMode = REPOS_MODE_PASSTHROUGH;
+                    m_open.store(false, std::memory_order_release);
+                    m_hoverWidgetId = -1;
+                    m_hoverTipWidgetId = -1;
+                    m_pressedWidgetId = -1;
+                    m_vrRepeatWidgetId = -1;
+                }
+                break;
+            }
+            case ACT_MR_PT_WIDTH: {
+                cfg.mrPassthroughPose.width = std::clamp(std::roundf((cfg.mrPassthroughPose.width + param * 0.04f) * 100.0f) / 100.0f, 0.16f, 1.50f);
+                cfg.mrPassthroughPose = ClampHudPanelPose(cfg.mrPassthroughPose);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_MR_PT_HEIGHT: {
+                cfg.mrPassthroughHeight = std::clamp(std::roundf((cfg.mrPassthroughHeight + param * 0.03f) * 100.0f) / 100.0f, 0.12f, 0.85f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_MR_PT_FEATHER: {
+                cfg.mrPassthroughFeather = std::clamp(std::roundf((cfg.mrPassthroughFeather + param * 0.01f) * 100.0f) / 100.0f, 0.01f, 0.20f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_MR_PT_OPACITY: {
+                cfg.mrPassthroughOpacity = std::clamp(std::roundf((cfg.mrPassthroughOpacity + param * 0.05f) * 100.0f) / 100.0f, 0.20f, 1.00f);
+                SaveVRConfigUnlocked(cfg);
+                break;
+            }
+            case ACT_RESET_MR_PT_POSE: {
+                cfg.mrPassthroughPose = GetDefaultPassthroughPose();
+                cfg.mrPassthroughHeight = 0.34f;
+                cfg.mrPassthroughFeather = 0.06f;
+                cfg.mrPassthroughOpacity = 1.00f;
+                SaveVRConfigUnlocked(cfg);
+                savedNote = ru ? L"Окно MR Passthrough сброшено" : L"MR Passthrough window reset";
+                break;
+            }
+            case ACT_CTRL_PASSTHROUGH_STEP: {
+                cfg.ctrlBindPassthrough = ((cfg.ctrlBindPassthrough + param) % VR_CTRL_BTN_COUNT + VR_CTRL_BTN_COUNT) % VR_CTRL_BTN_COUNT;
+                SaveVRConfigUnlocked(cfg);
                 break;
             }
             default:
                 break;
+        }
+    }
+
+    if (postApplyQuickStylePair) {
+        TMVSBridge::SetEnabled(true);
+        TMVSBridge::ApplyVisualStyleTmvsPairing(postQuickStyleVal);
+    }
+    if (postPushRtx) {
+        TMVSBridge::UpdateRtxSettings(postRtxSettings);
+    }
+    if (postQuickPhotoSky >= 0) {
+        TMVSBridge::ApplyQuickPhotoSky(postQuickPhotoSky);
+    }
+    if (postRandomLook || postSaveModeLook || postClearModeLook) {
+        char envKey[64] = {};
+        if (!GameHooks::GetActiveEnvKey(envKey, sizeof(envKey)) || envKey[0] == '\0') {
+            strcpy_s(envKey, "Global");
+        }
+        if (postRandomLook) {
+            TMVSBridge::ApplyRandomHarmoniousLook(envKey);
+        } else if (postClearModeLook) {
+            TMVSBridge::ClearSavedLookForEnv(envKey);
+        } else if (postSaveModeLook) {
+            TMVSBridge::SaveCurrentLookForEnv(envKey);
         }
     }
 
@@ -3204,6 +3570,23 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
         L"Hides flat 2D ShootMania HUD during live combat (auto-restores on Pause/Tab) in favor of 3D cards." };
 
     if (curPage == PAGE_QUICK) {
+        if (!cfg.quickSetupCompleted) {
+            DrawBox(m_dibDC, { 268, y, 1152, y + 66 }, RGB(18, 48, 66), RGB(68, 198, 224), 9);
+            DrawStr(m_dibDC, m_fontTab, { 282, y + 6, 740, y + 32 },
+                    ru ? L"Добро пожаловать! Быстрая настройка VR + RTX" : L"Welcome! Quick VR + RTX Setup",
+                    RGB(220, 248, 255), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            DrawStr(m_dibDC, m_fontSmall, { 282, y + 32, 740, y + 58 },
+                    ru ? L"Подберём движок света (DXR или Voxel GI), стиль Фотореализм и Dual-Eye 1.0x."
+                       : L"Pick DXR or Voxel GI automatically, Photoreal AgX style & Dual-Eye 1.0x.",
+                    RGB(165, 222, 245), DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            addBtnStyled({ 748, y + 14, 948, y + 52 }, ACT_QUICK_AUTO_SETUP, 0,
+                         ru ? L"Авто-настройка" : L"Auto Setup", true, BTN_TOGGLE);
+            addBtnStyled({ 956, y + 14, 1068, y + 52 }, ACT_RECENTER_VR, 0,
+                         ru ? L"Рецентр" : L"Recenter", false, BTN_ACCENT);
+            addBtnStyled({ 1076, y + 14, 1142, y + 52 }, ACT_QUICK_DISMISS_ONBOARD, 0,
+                         ru ? L"Скрыть" : L"Hide", false, BTN_DEFAULT);
+            y += 74;
+        }
         addSection(y, L"ГОТОВЫЕ ПРЕСЕТЫ VR (В 1 КЛИК)", L"1-CLICK VR PRESETS");
         {
             const bool isComfort = (cfg.horizonLock >= 0.60f && cfg.comfortVignette != VR_VIGNETTE_OFF &&
@@ -3251,6 +3634,45 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             y += 74;
         }
 
+        addSection(y, L"ГРАФИКА И ОСВЕЩЕНИЕ (RTX / TMVS)", L"GRAPHICS & LIGHTING (RTX / TMVS)");
+        {
+            VRRtxStatus qRtx{};
+            VRRtx::GetStatus(qRtx);
+            const bool noRtQ = (qRtx.dxrProbed && !qRtx.dxrSupported);
+            const wchar_t* engLbl[3] = {
+                ru ? L"Стандарт (TMVS)" : L"Standard (TMVS)",
+                ru ? L"3D Voxel GI" : L"3D Voxel GI",
+                noRtQ ? (ru ? L"RTX (нет RT)" : L"RTX (No RT)") : L"Hardware RTX"
+            };
+            for (int i = 0; i < 3; ++i) {
+                const int ex = 268 + i * 297;
+                const bool act = (cfg.rtxMode == i);
+                BtnStyle st = (i == 2 && noRtQ) ? BTN_AMBER : (act ? (i == 0 ? BTN_TOGGLE : BTN_ACCENT) : BTN_DEFAULT);
+                addBtnStyled({ ex, y, ex + 290, y + 34 }, ACT_RTX_SET_MODE, i, engLbl[i], act, st);
+            }
+            y += 40;
+            const wchar_t* styLbl[3] = {
+                ru ? L"Классика" : L"Classic",
+                ru ? L"Фотореализм (AgX)" : L"Photoreal (AgX)",
+                ru ? L"Кино / Неон" : L"Cinematic / Neon"
+            };
+            for (int i = 0; i < 3; ++i) {
+                const int sx = 268 + i * 297;
+                const bool act = (cfg.rtxStylePreset == i);
+                addBtnStyled({ sx, y, sx + 290, y + 32 }, ACT_RTX_SET_STYLE, i, styLbl[i], act,
+                             act ? (i == 2 ? BTN_AMBER : BTN_ACCENT) : BTN_DEFAULT);
+            }
+            y += 38;
+            {
+                const int rowHQ = 36;
+                RECT rL = addRowBox(y, rowHQ, ru ? L"Случайный свет/небо" : L"Random Look / Sky", 110, nullptr, RGB(234, 242, 250), false, 0);
+                addToggleBtn(rL, ACT_TOGGLE_RANDOM_LOOK, 0, cfg.randomLookMode);
+                addBtnStyled({ 717, y, 1152, y + rowHQ }, ACT_SHUFFLE_LOOK_NOW, 0,
+                             ru ? L"Перемешать свет и небо сейчас" : L"Shuffle Look & Sky Now", false, BTN_ACCENT);
+                y += 42;
+            }
+        }
+
         if (inSm) {
             addSection(y, L"SHOOTMANIA STORM: ГЛАВНОЕ", L"SHOOTMANIA STORM: ESSENTIALS");
             const int rowH = 38, dy = 43;
@@ -3273,6 +3695,13 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 addToggleBtn(rL, ACT_SM_TOGGLE_RECOIL, 0, cfg.smEnableWeaponRecoil, &kTipSmRecoil);
                 RECT rR = addRowBox(y, rowH, ru ? L"Скрыть стандарт. 2D HUD" : L"Hide Standard 2D HUD", 110, &kTipSmHideHud, RGB(234, 242, 250), false, 1);
                 addToggleBtn(rR, ACT_SM_TOGGLE_HIDE_STD_HUD, 0, cfg.smHideStandardHud, &kTipSmHideHud);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"3D VR-чат (в игре)" : L"3D VR Chat HUD", 110, nullptr, RGB(234, 242, 250), false, 0);
+                addToggleBtn(rL, ACT_TOGGLE_CHAT_HUD, 0, cfg.enableChatHud);
+                RECT rR = addRowBox(y, rowH, ru ? L"3D-индикатор попаданий" : L"3D Hit Indicator", 110, nullptr, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_SM_TOGGLE_HIT_INDICATOR, 0, cfg.smEnableHitIndicator);
                 y += dy;
             }
             {
@@ -3316,6 +3745,18 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 addToggleBtn(rL, ACT_TOGGLE_COCKPIT_EXP_FIX, 0, cfg.fixCockpitAutoExposure, &kTipTmExpFix);
                 RECT rR = addRowBox(y, rowH, ru ? L"Тени дальних машин" : L"Distant Car Shadows", 110, &kTipTmShadows, RGB(234, 242, 250), false, 1);
                 addToggleBtn(rR, ACT_TOGGLE_DISTANT_CAR_SHADOWS, 0, cfg.fixDistantCarShadows, &kTipTmShadows);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"3D VR-чат (в игре)" : L"3D VR Chat HUD", 110, nullptr, RGB(234, 242, 250), false, 0);
+                addToggleBtn(rL, ACT_TOGGLE_CHAT_HUD, 0, cfg.enableChatHud);
+                if (GameHooks::IsInstalled() && GameHooks::IsSpectatorOrReplay()) {
+                    addBtnStyled({ 717, y, 1152, y + rowH }, ACT_SET_PAGE, PAGE_TM_COMFORT,
+                                 ru ? L"Открыть VR Фоторежим ->" : L"Open VR Photo Mode ->", false, BTN_ACCENT);
+                } else {
+                    RECT rR = addRowBox(y, rowH, ru ? L"RT-отражения воды (360°)" : L"360° RT Water Refl.", 110, nullptr, RGB(234, 242, 250), false, 1);
+                    addToggleBtn(rR, ACT_RTX_WATER_REFL, 0, cfg.rtxWaterReflections);
+                }
                 y += dy;
             }
         }
@@ -3412,6 +3853,14 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             RECT rR = addRowBox(y, rowH, ru ? L"Фиксация горизонта" : L"Horizon Lock", 186, &kTipTmHorizon, RGB(234, 242, 250), false, 1);
             swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.horizonLock * 100.0f)));
             addStepper(rR, 90, ACT_HORIZON_STEP, buf, &kTipTmHorizon, -1, 1, false, 34);
+            y += dy;
+        }
+        {
+            static const UiTip kTipAdaptiveH{ L"Адаптивный горизонт", L"Adaptive Horizon",
+                L"Плавно (квадратично) отпускает фиксацию горизонта на крутых рампах, стенах и мёртвых петлях.",
+                L"Smoothly (quadratically) releases Horizon Lock on steep ramps, walls, and loops." };
+            RECT r = addRowBox(y, rowH, ru ? L"Адаптивный горизонт (отпуск на петлях и стенах)" : L"Adaptive Horizon (Release on Loops & Ramps)", 110, &kTipAdaptiveH, RGB(234, 242, 250), true);
+            addToggleBtn(r, ACT_TOGGLE_ADAPTIVE_HORIZON, 0, cfg.adaptiveHorizon, &kTipAdaptiveH);
             y += dy;
         }
         {
@@ -3722,6 +4171,38 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                          ru ? L"Сбросить позиции всех 7 панелей" : L"Reset All 7 Panel Poses", false, BTN_DEFAULT);
             y += 48;
         }
+        addSection(y, L"3D VR-ЧАТ И БЫСТРЫЙ ПРОСМОТР (PEEK HUD)", L"3D VR CHAT HUD & PEEK HUD");
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"3D VR-чат в гонке" : L"Enable 3D VR Chat", 110, nullptr, RGB(234, 242, 250), false, 0);
+            addToggleBtn(rL, ACT_TOGGLE_CHAT_HUD, 0, cfg.enableChatHud);
+            RECT rR = addRowBox(y, rowH, ru ? L"Авто-скрытие чата" : L"Auto-Fade Inactive Chat", 110, nullptr, RGB(234, 242, 250), false, 1);
+            addToggleBtn(rR, ACT_TOGGLE_CHAT_AUTOFADE, 0, cfg.chatAutoFade);
+            y += dy;
+        }
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"Время до затухания" : L"Fade After (sec)", 186, nullptr, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%.0f s", cfg.chatFadeSec);
+            addStepper(rL, 90, ACT_CHAT_FADE_SEC, buf, nullptr, -1, 1, false, 34);
+            RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность чата" : L"Chat Opacity", 186, nullptr, RGB(234, 242, 250), false, 1);
+            swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.chatOpacity * 100.0f)));
+            addStepper(rR, 90, ACT_CHAT_OPACITY, buf, nullptr, -1, 1, false, 34);
+            y += dy;
+        }
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"Ширина окна чата" : L"Chat Width", 186, nullptr, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%.2f m", cfg.chatPose.width);
+            addStepper(rL, 90, ACT_CHAT_WIDTH, buf, nullptr, -1, 1, false, 34);
+            addBtnStyled({ 717, y, 956, y + rowH }, ACT_PLACE_CHAT_HUD, 0,
+                         ru ? L"Двигать чат рукой" : L"Grab & Place Chat", false, BTN_ACCENT);
+            addBtnStyled({ 964, y, 1152, y + rowH }, ACT_RESET_CHAT_POSE, 0,
+                         ru ? L"Сброс позы" : L"Reset Pose", false, BTN_DEFAULT);
+            y += dy;
+        }
+        {
+            RECT r = addRowBox(y, rowH, ru ? L"Кнопка Peek HUD (показать HUD и чат удержанием)" : L"Peek HUD Hold Button (show HUD & chat)", 280, nullptr, RGB(234, 242, 250), true);
+            addStepper(r, 180, ACT_CTRL_PEEK_HUD_STEP, GetCtrlBtnLoc(cfg.ctrlBindPeekHud, ru), nullptr, -1, 1, true);
+            y += dy;
+        }
         addInfoBanner(y, 48, RGB(18, 34, 52), RGB(48, 108, 156),
                       ru ? L"2D HUD игры скрывается в гонке и сам включается на финише, паузе, Tab и подиуме. Раскладка сохраняется для модели авто."
                          : L"Game 2D HUD hides while racing and auto-shows on Finish, Pause, Tab & Podium. Layout saves per 3D car model.",
@@ -3832,6 +4313,54 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             y += dy;
         }
 
+        addSection(y, L"[EXP] VR ФОТОРЕЖИМ В ПОВТОРАХ", L"[EXP] REPLAY VR PHOTO MODE", true);
+        {
+            const bool photoOn = GameHooks::IsInstalled() && GameHooks::IsPhotoModeActive();
+            addBtnStyled({ 268, y, 608, y + rowH }, ACT_PHOTO_TOGGLE_FREE_CAM, 0,
+                         photoOn ? (ru ? L"Свободная 6DoF камера: ВКЛ" : L"Free 6DoF Camera: ON")
+                                 : (ru ? L"Свободная 6DoF камера: ВЫКЛ" : L"Free 6DoF Camera: OFF"),
+                         photoOn, BTN_TOGGLE);
+            addBtnStyled({ 616, y, 876, y + rowH }, ACT_PHOTO_RESET_CAM, 0,
+                         ru ? L"Сброс к машине" : L"Reset to Car", false, BTN_DEFAULT);
+            addBtnStyled({ 884, y, 1152, y + rowH }, ACT_PHOTO_PAUSE_TOGGLE, 0,
+                         ru ? L"Пауза / Плей (Space)" : L"Pause / Play (Space)", false, BTN_DEFAULT);
+            y += dy;
+        }
+        {
+            const wchar_t* skyLbl[7] = {
+                ru ? L"День" : L"Day", ru ? L"Закат" : L"Sunset", ru ? L"Ночь" : L"Night",
+                ru ? L"Ч. дыра" : L"BlackHole", ru ? L"Аврора" : L"Aurora", ru ? L"Кольцо" : L"Ring",
+                ru ? L"Рандом" : L"Random"
+            };
+            const int bw = 121, gap = 6;
+            for (int i = 0; i < 7; ++i) {
+                const int bx = 268 + i * (bw + gap);
+                addBtnStyled({ bx, y, bx + bw, y + 34 }, ACT_PHOTO_QUICK_SKY, i, skyLbl[i], false, i == 6 ? BTN_AMBER : BTN_DEFAULT);
+            }
+            y += 40;
+        }
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"Поворот неба (азимут)" : L"Sky Rotation", 186, nullptr, RGB(234, 242, 250), false, 0);
+            TMVSUiSnapshot tmPh{};
+            TMVSBridge::GetUiSnapshot(tmPh);
+            swprintf_s(buf, L"%.0f°", tmPh.skyRotation);
+            addStepper(rL, 90, ACT_TMVS_SKY_ROT, buf, nullptr, -1, 1, false, 34);
+            addBtnStyled({ 717, y, 1152, y + rowH }, ACT_PHOTO_CAPTURE_PNG, 0,
+                         ru ? L"Сделать чистое фото (PNG)" : L"Take Clean Photo (PNG)", true, BTN_ACCENT);
+            y += dy;
+        }
+        {
+            wchar_t toast[128] = {};
+            if (OpenXRManager::Get().GetLastPhotoToast(toast, 128)) {
+                wchar_t msg[192] = {};
+                swprintf_s(msg, ru ? L"Сохранено: Изображения\\Trackmania2_VR_Photos\\%ls"
+                                   : L"Saved: Pictures\\Trackmania2_VR_Photos\\%ls", toast);
+                DrawBox(m_dibDC, { 268, y, 1152, y + 28 }, RGB(17, 50, 44), RGB(54, 198, 152), 6);
+                DrawStr(m_dibDC, m_fontSmall, { 278, y, 1142, y + 28 }, msg, RGB(150, 252, 210), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += 34;
+            }
+        }
+
         addBtnStyled({ 268, y + 4, 1152, y + 42 }, ACT_RESET_TM_EXP_DEFAULTS, 0,
                      ru ? L"Сбросить все [EXP] настройки Trackmania к безопасным (ВЫКЛ)"
                         : L"Reset All Trackmania [EXP] Settings (OFF)",
@@ -3924,6 +4453,11 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             addToggleBtn(r, ACT_SM_TOGGLE_JETPACK_HIT_HAPTICS, 0, cfg.smEnableJetpackHitHaptics, &kTipHitJet);
             y += dy;
         }
+        {
+            RECT r = addRowBox(y, rowH, ru ? L"3D-индикатор попаданий и хитмаркер" : L"3D Damage Direction Indicator & Hitmarker", 110, nullptr, RGB(234, 242, 250), true);
+            addToggleBtn(r, ACT_SM_TOGGLE_HIT_INDICATOR, 0, cfg.smEnableHitIndicator);
+            y += dy;
+        }
 
         addBtnStyled({ 268, y + 6, 1152, y + 44 }, ACT_SM_RESET_DEFAULTS, 0,
                      ru ? L"Сбросить настройки ShootMania (прицел и отдача) по умолчанию"
@@ -3990,6 +4524,43 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             addBtnStyled({ 717, y + 4, 1152, y + 42 }, ACT_SM_RESET_ALL_HUD_PANELS, 0,
                          ru ? L"Сбросить позиции и привязки (4)" : L"Reset All 4 Poses & Anchors", false, BTN_DEFAULT);
             y += 50;
+        }
+        {
+            RECT r = addRowBox(y, rowH, ru ? L"3D-индикатор попаданий и хитмаркер" : L"3D Damage Direction Indicator & Hitmarker", 110, nullptr, RGB(234, 242, 250), true);
+            addToggleBtn(r, ACT_SM_TOGGLE_HIT_INDICATOR, 0, cfg.smEnableHitIndicator);
+            y += dy;
+        }
+        addSection(y, L"3D VR-ЧАТ И БЫСТРЫЙ ПРОСМОТР (PEEK HUD)", L"3D VR CHAT HUD & PEEK HUD");
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"3D VR-чат в бою" : L"Enable 3D VR Chat", 110, nullptr, RGB(234, 242, 250), false, 0);
+            addToggleBtn(rL, ACT_TOGGLE_CHAT_HUD, 0, cfg.enableChatHud);
+            RECT rR = addRowBox(y, rowH, ru ? L"Авто-скрытие чата" : L"Auto-Fade Inactive Chat", 110, nullptr, RGB(234, 242, 250), false, 1);
+            addToggleBtn(rR, ACT_TOGGLE_CHAT_AUTOFADE, 0, cfg.chatAutoFade);
+            y += dy;
+        }
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"Время до затухания" : L"Fade After (sec)", 186, nullptr, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%.0f s", cfg.chatFadeSec);
+            addStepper(rL, 90, ACT_CHAT_FADE_SEC, buf, nullptr, -1, 1, false, 34);
+            RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность чата" : L"Chat Opacity", 186, nullptr, RGB(234, 242, 250), false, 1);
+            swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.chatOpacity * 100.0f)));
+            addStepper(rR, 90, ACT_CHAT_OPACITY, buf, nullptr, -1, 1, false, 34);
+            y += dy;
+        }
+        {
+            RECT rL = addRowBox(y, rowH, ru ? L"Ширина окна чата" : L"Chat Width", 186, nullptr, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%.2f m", cfg.chatPose.width);
+            addStepper(rL, 90, ACT_CHAT_WIDTH, buf, nullptr, -1, 1, false, 34);
+            addBtnStyled({ 717, y, 956, y + rowH }, ACT_PLACE_CHAT_HUD, 0,
+                         ru ? L"Двигать чат рукой" : L"Grab & Place Chat", false, BTN_ACCENT);
+            addBtnStyled({ 964, y, 1152, y + rowH }, ACT_RESET_CHAT_POSE, 0,
+                         ru ? L"Сброс позы" : L"Reset Pose", false, BTN_DEFAULT);
+            y += dy;
+        }
+        {
+            RECT r = addRowBox(y, rowH, ru ? L"Кнопка Peek HUD (показать HUD и чат удержанием)" : L"Peek HUD Hold Button (show HUD & chat)", 280, nullptr, RGB(234, 242, 250), true);
+            addStepper(r, 180, ACT_CTRL_PEEK_HUD_STEP, GetCtrlBtnLoc(cfg.ctrlBindPeekHud, ru), nullptr, -1, 1, true);
+            y += dy;
         }
         addInfoBanner(y, 50, RGB(18, 34, 52), RGB(48, 108, 156),
                       ru ? L"Привязка: Визор (взгляд), Лев. запястье (часы) или Оружие (прав. рука); без контроллеров — авто-визор."
@@ -4118,8 +4689,36 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 swprintf_s(buf, L"%.2fx", cfg.desktopMirrorZoom);
                 addStepper(rR, 90, ACT_MIRROR_ZOOM, buf, nullptr, -1, 1, false, 34);
             } else {
-                addRowBox(y, rowH, ru ? L"Зум доступен в 'Стабильный'/'1 глаз'" : L"Zoom active in Stabilized / 1-Eye", 16, nullptr, RGB(125, 145, 170), false, 1);
+                addRowBox(y, rowH, ru ? L"Зум доступен в 'Стабильный'/'1 глаз'/'Кино'" : L"Zoom active in Stabilized / 1-Eye / Cinema", 16, nullptr, RGB(125, 145, 170), false, 1);
             }
+            y += dy;
+        }
+        {
+            static const UiTip kTipMirrorCrop{ L"Кроп 16:9 на мониторе", L"16:9 Monitor Crop",
+                L"Обрезает зеркало VR до пропорций 16:9 без растягивания (удобно для OBS и YouTube).",
+                L"Crops the VR mirror to 16:9 without stretching (ideal for OBS & YouTube)." };
+            static const UiTip kTipHideMenuMir{ L"Скрыть меню на мониторе", L"Hide Menu on Mirror",
+                L"Не рисует панель настроек VR на мониторе ПК, оставляя её видимой только в шлеме.",
+                L"Hides this VR settings panel from the PC desktop mirror while keeping it visible in VR." };
+            RECT rL = addRowBox(y, rowH, ru ? L"Кроп 16:9 (без растяжения)" : L"16:9 Crop (No Stretch)", 110, &kTipMirrorCrop, RGB(234, 242, 250), false, 0);
+            addToggleBtn(rL, ACT_TOGGLE_MIRROR_CROP, 0, cfg.desktopMirrorCrop16x9, &kTipMirrorCrop);
+            RECT rR = addRowBox(y, rowH, ru ? L"Скрыть меню на мониторе" : L"Hide Menu on Mirror", 110, &kTipHideMenuMir, RGB(234, 242, 250), false, 1);
+            addToggleBtn(rR, ACT_TOGGLE_HIDE_MENU_MIRROR, 0, cfg.hideMenuOnMirror, &kTipHideMenuMir);
+            y += dy;
+        }
+        {
+            static const UiTip kTipScreenCurve{ L"Изгиб экрана / HUD", L"Screen / HUD Curve",
+                L"Изогнутый цилиндрический экран OpenXR для кинотеатра и 2D HUD (0° = плоский). Редактор остаётся плоским.",
+                L"Curved OpenXR cylinder layer for cinema menu & 2D HUD (0° = flat). Editors remain flat." };
+            static const UiTip kTipHud2dOp{ L"Прозрачность 2D HUD", L"2D HUD Opacity",
+                L"Регулирует прозрачность стандартного 2D HUD игры во время гонки.",
+                L"Adjusts opacity of the game's standard 2D HUD during racing." };
+            RECT rL = addRowBox(y, rowH, ru ? L"Изгиб экрана / HUD" : L"Screen / HUD Curve", 186, &kTipScreenCurve, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%d°", static_cast<int>(std::lround(cfg.screenCurveDeg)));
+            addStepper(rL, 90, ACT_SCREEN_CURVE_STEP, buf, &kTipScreenCurve, -1, 1, false, 34);
+            RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность 2D HUD" : L"2D HUD Opacity", 186, &kTipHud2dOp, RGB(234, 242, 250), false, 1);
+            swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.hud2dOpacity * 100.0f)));
+            addStepper(rR, 90, ACT_HUD_2D_OPACITY_STEP, buf, &kTipHud2dOp, -1, 1, false, 34);
             y += dy;
         }
 
@@ -4195,6 +4794,64 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                          ru ? L"Сбросить все [EXP] опции к безопасным по умолчанию" : L"Reset All [EXP] Settings to Safe Defaults",
                          false, BTN_AMBER);
             y += 48;
+
+            addSection(y, L"[EXP] MIXED REALITY PASSTHROUGH (ОКНО ДЛЯ РУЛЯ/КЛАВИАТУРЫ)", L"[EXP] MIXED REALITY PASSTHROUGH WINDOW", true);
+            {
+                bool hasFb = false, hasAlpha = false, ptOk = true;
+                OpenXRManager::Get().GetPassthroughCapabilities(hasFb, hasAlpha, ptOk);
+                const wchar_t* capMsg = (hasFb && ptOk)
+                    ? (ru ? L"Статус OpenXR: XR_FB_passthrough поддерживается (цветной/ч-б проброс)"
+                          : L"OpenXR Status: XR_FB_passthrough supported (hardware passthrough)")
+                    : (hasAlpha
+                        ? (ru ? L"Статус OpenXR: Режим ALPHA_BLEND (прозрачное окно через рантайм)"
+                              : L"OpenXR Status: ALPHA_BLEND fallback supported")
+                        : (ru ? L"Статус OpenXR: Проброс не обнаружен (в Virtual Desktop включите Passthrough)"
+                              : L"OpenXR Status: Not reported by runtime (enable Passthrough in VD / Link)"));
+                DrawBox(m_dibDC, { 268, y, 1152, y + 28 },
+                        ((hasFb && ptOk) || hasAlpha) ? RGB(17, 50, 44) : RGB(48, 38, 22),
+                        ((hasFb && ptOk) || hasAlpha) ? RGB(54, 198, 152) : RGB(196, 148, 62), 6);
+                DrawStr(m_dibDC, m_fontSmall, { 278, y, 1142, y + 28 }, capMsg,
+                        ((hasFb && ptOk) || hasAlpha) ? RGB(150, 252, 210) : RGB(255, 224, 152),
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                y += 34;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"[EXP] Окно MR Passthrough" : L"[EXP] Enable MR Window", 110, nullptr, RGB(255, 224, 152), false, 0);
+                addToggleBtn(rL, ACT_TOGGLE_MR_PASSTHROUGH, 0, cfg.enableMrPassthrough);
+                RECT rR = addRowBox(y, rowH, ru ? L"Только в салоне" : L"Cockpit-Only Window", 110, nullptr, RGB(234, 242, 250), false, 1);
+                addToggleBtn(rR, ACT_TOGGLE_MR_PT_COCKPIT, 0, cfg.mrPassthroughCockpitOnly);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Ширина окна" : L"Window Width", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.2f m", cfg.mrPassthroughPose.width);
+                addStepper(rL, 90, ACT_MR_PT_WIDTH, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Высота окна" : L"Window Height", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%.2f m", cfg.mrPassthroughHeight);
+                addStepper(rR, 90, ACT_MR_PT_HEIGHT, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT rL = addRowBox(y, rowH, ru ? L"Размытие краёв" : L"Edge Feather", 186, nullptr, RGB(234, 242, 250), false, 0);
+                swprintf_s(buf, L"%.2f m", cfg.mrPassthroughFeather);
+                addStepper(rL, 90, ACT_MR_PT_FEATHER, buf, nullptr, -1, 1, false, 34);
+                RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность окна" : L"Cutout Opacity", 186, nullptr, RGB(234, 242, 250), false, 1);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.mrPassthroughOpacity * 100.0f)));
+                addStepper(rR, 90, ACT_MR_PT_OPACITY, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT r = addRowBox(y, rowH, ru ? L"Кнопка вкл/выкл окна MR" : L"Quick Toggle Button", 280, nullptr, RGB(234, 242, 250), true);
+                addStepper(r, 180, ACT_CTRL_PASSTHROUGH_STEP, GetCtrlBtnLoc(cfg.ctrlBindPassthrough, ru), nullptr, -1, 1, true);
+                y += dy;
+            }
+            {
+                addBtnStyled({ 268, y, 703, y + rowH }, ACT_PLACE_MR_PASSTHROUGH, 0,
+                             ru ? L"Поставить окно рукой (VR)" : L"Grab & Place MR Window (VR)", false, BTN_ACCENT);
+                addBtnStyled({ 717, y, 1152, y + rowH }, ACT_RESET_MR_PT_POSE, 0,
+                             ru ? L"Сбросить позу и размер окна MR" : L"Reset MR Window Pose & Size", false, BTN_DEFAULT);
+                y += dy;
+            }
         } else {
             addUnlockAllBanner(y,
                 L"Настройки 2D-HUD и [EXP] (FSR 1.0, NIS, FOV-кроп, OpenXR Depth, Масштаб) скрыты в базовом режиме.",
@@ -4440,6 +5097,36 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                                  ru ? L"Сброс пресета" : L"Reset Preset", false, BTN_AMBER);
                     y += dy;
                 }
+                addSection(y, L"ИНДИВИДУАЛЬНЫЙ СВЕТ ПО РЕЖИМУ / СЛУЧАЙНЫЙ", L"PER-MODE LIGHTING / RANDOM");
+                {
+                    char envKey[64] = {};
+                    if (!GameHooks::GetActiveEnvKey(envKey, sizeof(envKey)) || envKey[0] == '\0') strcpy_s(envKey, "Global");
+                    std::wstring envW(envKey, envKey + strlen(envKey));
+                    char lookName[96] = {};
+                    TMVSBridge::GetLastAppliedLookName(lookName, sizeof(lookName));
+                    std::wstring lookW(lookName, lookName + strlen(lookName));
+                    auto itLook = cfg.modeLooks.find(envKey);
+                    const bool hasSaved = (itLook != cfg.modeLooks.end() && itLook->second.hasSaved);
+                    wchar_t modeLine[192] = {};
+                    swprintf_s(modeLine, ru ? L"Режим: %ls   |   Выбор: %ls   |   Активно: %ls"
+                                            : L"Mode: %ls   |   Source: %ls   |   Applied: %ls",
+                               envW.c_str(),
+                               cfg.randomLookMode ? (ru ? L"Случайный" : L"Random")
+                                                  : (hasSaved ? (ru ? L"Сохранён" : L"Saved") : (ru ? L"Авто-рандом" : L"Auto-random")),
+                               lookW.empty() ? L"..." : lookW.c_str());
+                    DrawBox(m_dibDC, { 268, y, 1152, y + 28 }, RGB(18, 28, 42), RGB(56, 86, 122), 6);
+                    DrawStr(m_dibDC, m_fontSmall, { 278, y, 1142, y + 28 }, modeLine, RGB(164, 212, 255), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    y += 34;
+                }
+                {
+                    RECT rL = addRowBox(y, rowH, ru ? L"Случайный свет/небо/погода" : L"Random Lighting / Sky / Weather", 110, nullptr, RGB(234, 242, 250), false, 0);
+                    addToggleBtn(rL, ACT_TOGGLE_RANDOM_LOOK, 0, cfg.randomLookMode);
+                    addBtnStyled({ 717, y, 932, y + rowH }, ACT_SHUFFLE_LOOK_NOW, 0,
+                                 ru ? L"Перемешать сейчас" : L"Shuffle Now", false, BTN_ACCENT);
+                    addBtnStyled({ 939, y, 1152, y + rowH }, ACT_CLEAR_MODE_LOOK, 0,
+                                 ru ? L"Сбросить выбор режима" : L"Clear Mode Look", false, BTN_DEFAULT);
+                    y += dy;
+                }
             } else {
                 addUnlockAllBanner(y,
                     L"Авто-настроение карт, коды TMVS1 и рискованные [EXP] опции скрыты в базовом режиме.",
@@ -4507,8 +5194,10 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                     const wchar_t* vLbl = ru
                         ? (cfg.rtxDebugView == 1 ? L"Сплит A|B" : cfg.rtxDebugView == 2 ? L"RT Отраж." : cfg.rtxDebugView == 3 ? L"RT Свет GI" : cfg.rtxDebugView == 4 ? L"RT Тени/AO" : cfg.rtxDebugView == 5 ? L"G-Buf Z+N" : L"Финал")
                         : (cfg.rtxDebugView == 1 ? L"Split A|B" : cfg.rtxDebugView == 2 ? L"RT Refl" : cfg.rtxDebugView == 3 ? L"RT GI" : cfg.rtxDebugView == 4 ? L"RT Shadow" : cfg.rtxDebugView == 5 ? L"G-Buf Z+N" : L"Final");
-                    RECT rF = addRowBox(y, rowH, ru ? L"RTX Просмотр (сессия)" : L"RTX Preview (session)", 238, &kTipRtxView, RGB(180, 240, 255), true, 0);
-                    addStepper(rF, 142, ACT_RTX_DEBUG_VIEW, vLbl, &kTipRtxView, -1, 1, true, 34);
+                    RECT rL = addRowBox(y, rowH, ru ? L"RTX Просмотр (сессия)" : L"RTX Preview (session)", 238, &kTipRtxView, RGB(180, 240, 255), false, 0);
+                    addStepper(rL, 142, ACT_RTX_DEBUG_VIEW, vLbl, &kTipRtxView, -1, 1, true, 34);
+                    RECT rR = addRowBox(y, rowH, ru ? L"RT-отражения на воде (360°)" : L"360° RT Water Reflections", 110, nullptr, RGB(180, 240, 255), false, 1);
+                    addToggleBtn(rR, ACT_RTX_WATER_REFL, 0, cfg.rtxWaterReflections);
                     y += dy;
                 }
                 addSection(y,
@@ -4711,6 +5400,11 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                 RECT rR = addRowBox(y, rowH, ru ? L"Прозрачность воды" : L"Water Clarity", 186, nullptr, RGB(234, 242, 250), false, 1);
                 swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(tm.waterClarity * 100.0f)));
                 addStepper(rR, 90, ACT_TMVS_WATER_CLARITY, buf, nullptr, -1, 1, false, 34);
+                y += dy;
+            }
+            {
+                RECT r = addRowBox(y, rowH, ru ? L"RT-отражения на воде (360°, DXR / Voxel GI)" : L"360° RT Water Reflections (DXR / Voxel GI)", 110, nullptr, RGB(180, 240, 255), true);
+                addToggleBtn(r, ACT_RTX_WATER_REFL, 0, cfg.rtxWaterReflections);
                 y += dy;
             }
         } else {
@@ -4957,6 +5651,21 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             y += dy;
         }
         {
+            static const UiTip kTipSteerCurve{ L"Нелинейность руля", L"Steer Curve",
+                L"Степень кривой отклика левого стика (1.00 = линейно, выше = точнее в центре).",
+                L"Left thumbstick steering response exponent (1.00 = linear, higher = finer center control)." };
+            static const UiTip kTipSteerCap{ L"Лимит руля (Action Key)", L"Steer Limit (Action Key)",
+                L"Ограничивает максимальный угол поворота стика (как Action Keys в Trackmania).",
+                L"Caps maximum thumbstick steering angle (Action Key style)." };
+            RECT rL = addRowBox(y, rowH, ru ? L"Нелинейность руля" : L"Steer Curve", 186, &kTipSteerCurve, RGB(234, 242, 250), false, 0);
+            swprintf_s(buf, L"%.2f", cfg.steerNonLinearity);
+            addStepper(rL, 90, ACT_STEER_NONLIN_STEP, buf, &kTipSteerCurve, -1, 1, false, 34);
+            RECT rR = addRowBox(y, rowH, ru ? L"Лимит руля (Action Key)" : L"Steer Limit (Action Key)", 186, &kTipSteerCap, RGB(234, 242, 250), false, 1);
+            swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(cfg.steerCap * 100.0f)));
+            addStepper(rR, 90, ACT_STEER_CAP_STEP, buf, &kTipSteerCap, -1, 1, false, 34);
+            y += dy;
+        }
+        {
             RECT r = addRowBox(y, rowH, ru ? L"Отображать 3D-модели контроллеров в меню и интерфейсе" : L"Show 3D Controller Models in Menu & UI", 110, nullptr, RGB(234, 242, 250), true);
             addToggleBtn(r, ACT_TOGGLE_CTRL_MENU_SHOW, 0, cfg.showControllersInMenu);
             y += dy + 2;
@@ -4997,8 +5706,8 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
             L"Нажмите на кнопку и выберите любую клавишу/комбинацию. Esc отменяет, Del или Backspace очищает бинд.",
             L"Click and press any key or Ctrl/Alt/Shift combo. Esc cancels; Del/Bksp clears." };
         for (int i = 0; i < HK_COUNT; ++i) {
-            const int col = (i < 8) ? 0 : 1;
-            const int row = (i < 8) ? i : (i - 8);
+            const int col = (i < 9) ? 0 : 1;
+            const int row = (i < 9) ? i : (i - 9);
             const int x0 = (col == 0) ? 268 : 717;
             const int x1 = (col == 0) ? 703 : 1152;
             const int y0 = y + row * 46;
@@ -5026,7 +5735,7 @@ void VRSettingsUI::RebuildCanvasAndUploadLocked() {
                     isCap ? RGB(255, 250, 220) : RGB(220, 242, 255),
                     DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
-        const int btnY = y + 8 * 46 + 4;
+        const int btnY = y + 9 * 46 + 4;
         addBtnStyled({ 268, btnY, 703, btnY + 42 }, ACT_PRESET_COMPACT_KEYS, 0,
                      ru ? L"Предустановка 60%/80% (Alt + Стрелки / W,S,R)" : L"60%/80% Compact Preset (Alt + Arrows / W,S,R)",
                      false, BTN_ACCENT);

@@ -654,6 +654,14 @@ void writeFields(const Settings& settings, IniFile& ini, const wchar_t* section,
     }
 }
 
+// Cut UTF-8 text at a byte limit without splitting a multi-byte character.
+void cutUtf8(std::string& text, size_t maxBytes) {
+    if (text.size() <= maxBytes) return;
+    size_t n = maxBytes;
+    while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) n--;
+    text.resize(n);
+}
+
 // Preset names become file names: keep them simple.
 std::string sanitizeName(const std::string& name) {
     std::string out;
@@ -663,7 +671,8 @@ std::string sanitizeName(const std::string& name) {
     }
     while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     while (!out.empty() && out.front() == ' ') out.erase(out.begin());
-    if (out.size() > 40) out.resize(40);
+    cutUtf8(out, 40);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     return out;
 }
 
@@ -1414,6 +1423,24 @@ bool Config::saveUserPreset(const std::string& requested, const std::string& des
     return true;
 }
 
+bool Config::revertToBase() {
+    if (m_mapLook || m_basePreset.empty()) return false;
+    Settings out = settings;
+    if (!namedSettings(m_basePreset, out)) return false;
+    out.enabled = settings.enabled;
+    out.debugView = settings.debugView;
+    settings = out;
+    m_baseline = out;
+    preset = m_basePreset;
+    markDirty();
+    return true;
+}
+
+void Config::forgetBase() {
+    m_basePreset.clear();
+    m_baseline = settings;
+}
+
 void Config::deleteUserPreset(const std::string& name) {
     if (!isUserPreset(name)) return;
     DeleteFileW(presetFile(name).c_str());
@@ -1421,6 +1448,7 @@ void Config::deleteUserPreset(const std::string& name) {
     m_pictureVersion++;
     scanUserPresets();
     if (preset == name) preset = kCustomPreset; // keep the current look
+    if (m_basePreset == name) forgetBase();
     for (auto& mp : moodPreset) {
         if (mp == name) mp.clear();
     }
@@ -1439,7 +1467,7 @@ void Config::setPresetDescription(const std::string& name, const std::string& de
     // One line (the INI file has no line breaks), not longer than the card shows.
     std::string line;
     for (char ch : description) line += (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
-    if (line.size() > 140) line.resize(140);
+    cutUtf8(line, 140);
     WritePrivateProfileStringW(L"Info", L"Description", line.empty() ? nullptr : widen(line).c_str(), presetFile(name).c_str());
 }
 
@@ -1570,6 +1598,16 @@ std::string Config::mapTag() const {
     return compactTag(index, base, settings);
 }
 
+static size_t compactTagEnd(const std::string& lower, size_t at) {
+    const bool isCompact = (at + 5 < lower.size() && lower[at + 5] == ':');
+    if (isCompact) {
+        size_t end = lower.find(']', at + 6);
+        return end == std::string::npos ? lower.size() : end + 1;
+    }
+    size_t end = lower.find_first_of("\r\n", at);
+    return end == std::string::npos ? lower.size() : end;
+}
+
 std::string Config::withMapTag(const std::string& comments, const std::string& tag) {
     // The author's own text stays; an older tag of ours goes.
     std::string out = comments;
@@ -1577,8 +1615,7 @@ std::string Config::withMapTag(const std::string& comments, const std::string& t
     for (char& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
     size_t at;
     while ((at = lower.find("[tmvs")) != std::string::npos) {
-        size_t end = lower[at + 5] == ':' ? lower.find(']', at) : lower.find_first_of("\r\n", at);
-        end = end == std::string::npos ? lower.size() : end + (lower[at + 5] == ':' ? 1 : 0);
+        size_t end = compactTagEnd(lower, at);
         out.erase(at, end - at);
         lower.erase(at, end - at);
     }

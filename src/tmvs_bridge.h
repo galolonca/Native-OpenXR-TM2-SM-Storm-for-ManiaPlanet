@@ -164,6 +164,13 @@ void ResetCurrentPreset();
 void ResetExpDefaultsToSafe();
 bool CopyShareCode(wchar_t* outStatus, size_t cap, bool ru);
 bool PasteShareCode(wchar_t* outStatus, size_t cap, bool ru);
+bool WriteRgbPng(const wchar_t* fullPath, const unsigned char* rgb, int width, int height);
+void ApplyRandomHarmoniousLook(const char* envKey);
+void SaveCurrentLookForEnv(const char* envKey);
+void ClearSavedLookForEnv(const char* envKey);
+void ApplyQuickPhotoSky(int presetKind);
+void OnEnvOrMapTick();
+bool GetLastAppliedLookName(char* outBuf, size_t cap);
 
 // Typed setting adjusters (persist + live refresh)
 void AdjustFloatSetting(const char* key, float delta, float minV, float maxV);

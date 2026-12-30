@@ -114,13 +114,16 @@ enum SmHudAnchorMode : int {
 
 constexpr int REPOS_MODE_SM_HUD_BASE = REPOS_MODE_MIRROR + 1;                           // 10
 constexpr int REPOS_MODE_SM_HUD_END  = REPOS_MODE_SM_HUD_BASE + SM_HUD_PANEL_COUNT - 1; // 13
+constexpr int REPOS_MODE_CHAT        = REPOS_MODE_SM_HUD_END + 1;                       // 14
+constexpr int REPOS_MODE_PASSTHROUGH = REPOS_MODE_CHAT + 1;                             // 15
 
 enum VRDesktopMirrorMode : int {
     VR_MIRROR_RAW = 0,
     VR_MIRROR_STABILIZED = 1,
     VR_MIRROR_SINGLE_EYE = 2,
     VR_MIRROR_OFF = 3,
-    VR_MIRROR_COUNT = 4
+    VR_MIRROR_CINEMA = 4,
+    VR_MIRROR_COUNT = 5
 };
 
 enum VRUpscalerMode : int {
@@ -208,6 +211,20 @@ inline HudPanelPose GetDefaultMirrorPose() {
     return { 0.00f, 0.24f, -0.68f, 12.0f, 0.0f, 0.34f };
 }
 
+inline HudPanelPose GetDefaultChatPose() {
+    return { -0.44f, 0.02f, -0.84f, 0.0f, 22.0f, 0.42f };
+}
+
+inline HudPanelPose GetDefaultPassthroughPose() {
+    return { 0.00f, -0.34f, -0.52f, -38.0f, 0.0f, 0.58f };
+}
+
+struct ModeLookProfile {
+    bool hasSaved = false;
+    std::string tmvsCode;
+    int rtxStylePreset = VR_RTX_STYLE_PHOTOREAL;
+};
+
 inline HudPanelPose GetDefaultSmHudPanelPose(int idx, int anchorMode) {
     if (anchorMode == SM_HUD_ANCHOR_LEFT_WRIST) {
         return { 0.00f, 0.075f + 0.02f * static_cast<float>(idx & 1), 0.04f, -35.0f, 0.0f, 0.14f };
@@ -291,6 +308,8 @@ enum VRHotkeyAction : int {
     HK_SEAT_FWD,
     HK_SEAT_BACK,
     HK_SEAT_RESET,
+    HK_PEEK_HUD,
+    HK_TAKE_PHOTO,
     HK_COUNT
 };
 
@@ -321,6 +340,8 @@ inline void InitDefaultKeybinds(KeyBind out[HK_COUNT]) {
     out[HK_SEAT_FWD]          = { VK_ADD,      KEYMOD_NONE };
     out[HK_SEAT_BACK]         = { VK_SUBTRACT, KEYMOD_NONE };
     out[HK_SEAT_RESET]        = { VK_NUMPAD5,  KEYMOD_NONE };
+    out[HK_PEEK_HUD]          = { 0,           KEYMOD_NONE };
+    out[HK_TAKE_PHOTO]        = { VK_F4,       KEYMOD_NONE };
 }
 
 inline void ApplyCompactKeybinds(KeyBind out[HK_COUNT]) {
@@ -351,6 +372,8 @@ inline const char* GetHotkeyIniName(int action) {
         case HK_SEAT_FWD:          return "seatFwd";
         case HK_SEAT_BACK:         return "seatBack";
         case HK_SEAT_RESET:        return "seatReset";
+        case HK_PEEK_HUD:          return "peekHud";
+        case HK_TAKE_PHOTO:        return "takePhoto";
         default:                   return "unknown";
     }
 }
@@ -485,13 +508,16 @@ struct VRConfig {
     float worldScale = 1.0f;
     float ipdScale = 1.0f;
     float horizonLock = 0.00f;
+    bool adaptiveHorizon = false;
     float nearZ = 0.03f;
     float quadDistance = 2.2f;
     float quadWidth = 2.6f;
     float quadHeightOffset = 0.0f;
+    float screenCurveDeg = 30.0f;
     float hudDistance = 1.85f;
     float hudWidth = 1.85f;
     float hudHeightOffset = -0.04f;
+    float hud2dOpacity = 1.00f;
     bool hudHeadLocked = false;
     bool showCursor = true;
     bool disableVsync = true;
@@ -501,6 +527,8 @@ struct VRConfig {
     bool reuseDualEyePssm = true;            // Native Dual-Eye PSSM shadow cascade reuse
     int desktopMirrorMode = VR_MIRROR_STABILIZED;
     float desktopMirrorZoom = 1.15f;
+    bool desktopMirrorCrop16x9 = false;
+    bool hideMenuOnMirror = false;
     float casSharpening = 0.0f; // [EXP] AMD CAS Sharpening [0..1]
     int vrUpscalerMode = VR_UPSCALE_OFF_CAS; // [EXP] 0=Off/CAS, 1=AMD FSR 1.0, 2=NVIDIA NIS
     float fovCropScale = 1.00f;              // [EXP] FOV Edge Crop tangent scale [0.70..1.00] (1.00 = Off)
@@ -508,6 +536,8 @@ struct VRConfig {
     bool enableControllers = true;
     int controllerProfile = VR_CTRL_PROF_AUTO;
     float stickDeadzone = 0.06f;
+    float steerNonLinearity = 1.00f;
+    float steerCap = 1.00f;
     bool disableCarGlassReflections = true;
     bool fixCockpitAutoExposure = true;
     float cockpitExposureBias = 0.0f;
@@ -630,6 +660,34 @@ struct VRConfig {
     float rtxLocalSpec = 0.70f;       // [0.0..2.0]
     float rtxFoliageGlow = 0.55f;     // [0.0..1.5]
     float rtxAtmoGlow = 0.25f;        // [0.0..1.5]
+    bool  rtxWaterReflections = true; // 360-degree RT water reflections (DXR & Voxel GI)
+
+    // Per-mode saved lighting look + random mode
+    bool randomLookMode = false;
+    std::map<std::string, ModeLookProfile> modeLooks;
+
+    // Custom 3D VR Chat HUD + Peek HUD
+    bool enableChatHud = true;
+    bool chatAutoFade = true;
+    float chatFadeSec = 10.0f;
+    float chatOpacity = 0.88f;
+    HudPanelPose chatPose = GetDefaultChatPose();
+    int ctrlBindPeekHud = VR_CTRL_BTN_OFF;
+
+    // ShootMania 3D Hit Direction Indicator & Hitmarker
+    bool smEnableHitIndicator = true;
+
+    // [EXP] Mixed Reality Passthrough Window (wheel / keyboard)
+    bool enableMrPassthrough = false;
+    bool mrPassthroughCockpitOnly = true;
+    HudPanelPose mrPassthroughPose = GetDefaultPassthroughPose();
+    float mrPassthroughHeight = 0.34f;
+    float mrPassthroughFeather = 0.06f;
+    float mrPassthroughOpacity = 1.00f;
+    int ctrlBindPassthrough = VR_CTRL_BTN_OFF;
+
+    // Quick Setup onboarding banner state
+    bool quickSetupCompleted = false;
 
     int uiLanguage = VR_LANG_AUTO;
     bool uiSimpleMode = true; // true = clean Simple mode, false = All/Expert settings
@@ -1062,13 +1120,16 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "worldScale=%.3f\n", cfg.worldScale);
     fprintf(f, "ipdScale=%.3f\n", cfg.ipdScale);
     fprintf(f, "horizonLock=%.3f\n", cfg.horizonLock);
+    fprintf(f, "adaptiveHorizon=%d\n", cfg.adaptiveHorizon ? 1 : 0);
     fprintf(f, "nearZ=%.3f\n", cfg.nearZ);
     fprintf(f, "quadDistance=%.3f\n", cfg.quadDistance);
     fprintf(f, "quadWidth=%.3f\n", cfg.quadWidth);
     fprintf(f, "quadHeightOffset=%.3f\n", cfg.quadHeightOffset);
+    fprintf(f, "screenCurveDeg=%.1f\n", std::clamp(cfg.screenCurveDeg, 0.0f, 70.0f));
     fprintf(f, "hudDistance=%.3f\n", cfg.hudDistance);
     fprintf(f, "hudWidth=%.3f\n", cfg.hudWidth);
     fprintf(f, "hudHeightOffset=%.3f\n", cfg.hudHeightOffset);
+    fprintf(f, "hud2dOpacity=%.2f\n", std::clamp(cfg.hud2dOpacity, 0.20f, 1.00f));
     fprintf(f, "hudHeadLocked=%d\n", cfg.hudHeadLocked ? 1 : 0);
     fprintf(f, "showCursor=%d\n", cfg.showCursor ? 1 : 0);
     fprintf(f, "disableVsync=%d\n", cfg.disableVsync ? 1 : 0);
@@ -1078,6 +1139,8 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "reuseDualEyePssm=%d\n", cfg.reuseDualEyePssm ? 1 : 0);
     fprintf(f, "desktopMirrorMode=%d\n", std::clamp(cfg.desktopMirrorMode, 0, VR_MIRROR_COUNT - 1));
     fprintf(f, "desktopMirrorZoom=%.3f\n", std::clamp(cfg.desktopMirrorZoom, 1.00f, 1.40f));
+    fprintf(f, "desktopMirrorCrop16x9=%d\n", cfg.desktopMirrorCrop16x9 ? 1 : 0);
+    fprintf(f, "hideMenuOnMirror=%d\n", cfg.hideMenuOnMirror ? 1 : 0);
     fprintf(f, "casSharpening=%.3f\n", std::clamp(cfg.casSharpening, 0.0f, 1.0f));
     fprintf(f, "vrUpscalerMode=%d\n", std::clamp(cfg.vrUpscalerMode, 0, VR_UPSCALE_COUNT - 1));
     fprintf(f, "fovCropScale=%.3f\n", std::clamp(cfg.fovCropScale, 0.70f, 1.00f));
@@ -1085,6 +1148,8 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "enableControllers=%d\n", cfg.enableControllers ? 1 : 0);
     fprintf(f, "controllerProfile=%d\n", std::clamp(cfg.controllerProfile, 0, VR_CTRL_PROF_COUNT - 1));
     fprintf(f, "stickDeadzone=%.3f\n", cfg.stickDeadzone);
+    fprintf(f, "steerNonLinearity=%.2f\n", std::clamp(cfg.steerNonLinearity, 1.00f, 2.50f));
+    fprintf(f, "steerCap=%.2f\n", std::clamp(cfg.steerCap, 0.20f, 1.00f));
     fprintf(f, "disableCarGlassReflections=%d\n", cfg.disableCarGlassReflections ? 1 : 0);
     fprintf(f, "fixCockpitAutoExposure=%d\n", cfg.fixCockpitAutoExposure ? 1 : 0);
     fprintf(f, "cockpitExposureBias=%.2f\n", std::clamp(cfg.cockpitExposureBias, -1.5f, 1.5f));
@@ -1195,6 +1260,38 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "ctrlBindRecenter=%d\n", std::clamp(cfg.ctrlBindRecenter, 0, VR_CTRL_BTN_COUNT - 1));
     fprintf(f, "ctrlBindPreset=%d\n", std::clamp(cfg.ctrlBindPreset, 0, VR_CTRL_BTN_COUNT - 1));
     fprintf(f, "ctrlBindHandedness=%d\n", std::clamp(cfg.ctrlBindHandedness, 0, VR_CTRL_BTN_COUNT - 1));
+    fprintf(f, "ctrlBindPeekHud=%d\n", std::clamp(cfg.ctrlBindPeekHud, 0, VR_CTRL_BTN_COUNT - 1));
+    fprintf(f, "ctrlBindPassthrough=%d\n", std::clamp(cfg.ctrlBindPassthrough, 0, VR_CTRL_BTN_COUNT - 1));
+    fprintf(f, "quickSetupCompleted=%d\n", cfg.quickSetupCompleted ? 1 : 0);
+    fprintf(f, "randomLookMode=%d\n", cfg.randomLookMode ? 1 : 0);
+    fprintf(f, "enableChatHud=%d\n", cfg.enableChatHud ? 1 : 0);
+    fprintf(f, "chatAutoFade=%d\n", cfg.chatAutoFade ? 1 : 0);
+    fprintf(f, "chatFadeSec=%.1f\n", std::clamp(cfg.chatFadeSec, 3.0f, 60.0f));
+    fprintf(f, "chatOpacity=%.2f\n", std::clamp(cfg.chatOpacity, 0.25f, 1.00f));
+    {
+        const HudPanelPose cp = ClampHudPanelPose(cfg.chatPose);
+        fprintf(f, "chatOffX=%.3f\n", cp.offX);
+        fprintf(f, "chatOffY=%.3f\n", cp.offY);
+        fprintf(f, "chatOffZ=%.3f\n", cp.offZ);
+        fprintf(f, "chatPitchDeg=%.2f\n", cp.pitchDeg);
+        fprintf(f, "chatYawDeg=%.2f\n", cp.yawDeg);
+        fprintf(f, "chatWidth=%.3f\n", cp.width);
+    }
+    fprintf(f, "smEnableHitIndicator=%d\n", cfg.smEnableHitIndicator ? 1 : 0);
+    fprintf(f, "enableMrPassthrough=%d\n", cfg.enableMrPassthrough ? 1 : 0);
+    fprintf(f, "mrPassthroughCockpitOnly=%d\n", cfg.mrPassthroughCockpitOnly ? 1 : 0);
+    {
+        const HudPanelPose pp = ClampHudPanelPose(cfg.mrPassthroughPose);
+        fprintf(f, "mrPtOffX=%.3f\n", pp.offX);
+        fprintf(f, "mrPtOffY=%.3f\n", pp.offY);
+        fprintf(f, "mrPtOffZ=%.3f\n", pp.offZ);
+        fprintf(f, "mrPtPitchDeg=%.2f\n", pp.pitchDeg);
+        fprintf(f, "mrPtYawDeg=%.2f\n", pp.yawDeg);
+        fprintf(f, "mrPtWidth=%.3f\n", pp.width);
+    }
+    fprintf(f, "mrPassthroughHeight=%.3f\n", std::clamp(cfg.mrPassthroughHeight, 0.12f, 0.85f));
+    fprintf(f, "mrPassthroughFeather=%.3f\n", std::clamp(cfg.mrPassthroughFeather, 0.01f, 0.20f));
+    fprintf(f, "mrPassthroughOpacity=%.2f\n", std::clamp(cfg.mrPassthroughOpacity, 0.20f, 1.00f));
     GetDisableCarGlassReflectionsAtomic().store(cfg.disableCarGlassReflections, std::memory_order_relaxed);
     GetFixCockpitAutoExposureAtomic().store(cfg.fixCockpitAutoExposure, std::memory_order_relaxed);
     GetCockpitExposureBiasAtomic().store(std::clamp(cfg.cockpitExposureBias, -1.5f, 1.5f), std::memory_order_relaxed);
@@ -1238,6 +1335,7 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     fprintf(f, "localSpec=%.2f\n", std::clamp(cfg.rtxLocalSpec, 0.0f, 2.0f));
     fprintf(f, "foliageGlow=%.2f\n", std::clamp(cfg.rtxFoliageGlow, 0.0f, 1.5f));
     fprintf(f, "atmoGlow=%.2f\n", std::clamp(cfg.rtxAtmoGlow, 0.0f, 1.5f));
+    fprintf(f, "waterReflections=%d\n", cfg.rtxWaterReflections ? 1 : 0);
 
     fprintf(f, "\n[Keybinds]\n");
     for (int i = 0; i < HK_COUNT; ++i) {
@@ -1249,6 +1347,12 @@ inline void SaveVRConfigUnlocked(const VRConfig& cfg) {
     for (const auto& kv : cfg.modeProfiles) {
         if (kv.first.empty()) continue;
         WriteModeProfileSectionIni(f, kv.first.c_str(), kv.second);
+    }
+    for (const auto& kv : cfg.modeLooks) {
+        if (kv.first.empty() || !kv.second.hasSaved || kv.second.tmvsCode.empty()) continue;
+        fprintf(f, "\n[Look.%s]\n", kv.first.c_str());
+        fprintf(f, "rtxStylePreset=%d\n", std::clamp(kv.second.rtxStylePreset, 0, VR_RTX_STYLE_COUNT - 1));
+        fprintf(f, "tmvsCode=%s\n", kv.second.tmvsCode.c_str());
     }
     fclose(f);
 }
@@ -1326,13 +1430,16 @@ inline void LoadVRConfig() {
     cfg.worldScale = std::clamp(ReadIniFloat("VR", "worldScale", cfg.worldScale, path), 0.2f, 3.0f);
     cfg.ipdScale = std::clamp(ReadIniFloat("VR", "ipdScale", cfg.ipdScale, path), 0.0f, 2.5f);
     cfg.horizonLock = std::clamp(ReadIniFloat("VR", "horizonLock", cfg.horizonLock, path), 0.0f, 1.0f);
+    cfg.adaptiveHorizon = (GetPrivateProfileIntA("VR", "adaptiveHorizon", cfg.adaptiveHorizon ? 1 : 0, path) != 0);
     cfg.nearZ = std::clamp(ReadIniFloat("VR", "nearZ", cfg.nearZ, path), 0.01f, 0.5f);
     cfg.quadDistance = std::clamp(ReadIniFloat("VR", "quadDistance", cfg.quadDistance, path), 0.8f, 6.0f);
     cfg.quadWidth = std::clamp(ReadIniFloat("VR", "quadWidth", cfg.quadWidth, path), 0.6f, 8.0f);
     cfg.quadHeightOffset = std::clamp(ReadIniFloat("VR", "quadHeightOffset", cfg.quadHeightOffset, path), -1.5f, 1.5f);
+    cfg.screenCurveDeg = std::clamp(ReadIniFloat("VR", "screenCurveDeg", cfg.screenCurveDeg, path), 0.0f, 70.0f);
     cfg.hudDistance = std::clamp(ReadIniFloat("VR", "hudDistance", cfg.hudDistance, path), 0.8f, 5.0f);
     cfg.hudWidth = std::clamp(ReadIniFloat("VR", "hudWidth", cfg.hudWidth, path), 0.6f, 5.0f);
     cfg.hudHeightOffset = std::clamp(ReadIniFloat("VR", "hudHeightOffset", cfg.hudHeightOffset, path), -1.0f, 1.0f);
+    cfg.hud2dOpacity = std::clamp(ReadIniFloat("VR", "hud2dOpacity", cfg.hud2dOpacity, path), 0.20f, 1.00f);
     cfg.hudHeadLocked = (GetPrivateProfileIntA("VR", "hudHeadLocked", cfg.hudHeadLocked ? 1 : 0, path) != 0);
     cfg.showCursor = (GetPrivateProfileIntA("VR", "showCursor", cfg.showCursor ? 1 : 0, path) != 0);
     cfg.disableVsync = (GetPrivateProfileIntA("VR", "disableVsync", cfg.disableVsync ? 1 : 0, path) != 0);
@@ -1342,6 +1449,8 @@ inline void LoadVRConfig() {
     cfg.reuseDualEyePssm = (GetPrivateProfileIntA("VR", "reuseDualEyePssm", cfg.reuseDualEyePssm ? 1 : 0, path) != 0);
     cfg.desktopMirrorMode = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "desktopMirrorMode", cfg.desktopMirrorMode, path)), 0, VR_MIRROR_COUNT - 1);
     cfg.desktopMirrorZoom = std::clamp(ReadIniFloat("VR", "desktopMirrorZoom", cfg.desktopMirrorZoom, path), 1.00f, 1.40f);
+    cfg.desktopMirrorCrop16x9 = (GetPrivateProfileIntA("VR", "desktopMirrorCrop16x9", cfg.desktopMirrorCrop16x9 ? 1 : 0, path) != 0);
+    cfg.hideMenuOnMirror = (GetPrivateProfileIntA("VR", "hideMenuOnMirror", cfg.hideMenuOnMirror ? 1 : 0, path) != 0);
     cfg.casSharpening = std::clamp(ReadIniFloat("VR", "casSharpening", cfg.casSharpening, path), 0.0f, 1.0f);
     cfg.vrUpscalerMode = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "vrUpscalerMode", cfg.vrUpscalerMode, path)), 0, VR_UPSCALE_COUNT - 1);
     cfg.fovCropScale = std::clamp(ReadIniFloat("VR", "fovCropScale", cfg.fovCropScale, path), 0.70f, 1.00f);
@@ -1349,6 +1458,8 @@ inline void LoadVRConfig() {
     cfg.enableControllers = (GetPrivateProfileIntA("VR", "enableControllers", cfg.enableControllers ? 1 : 0, path) != 0);
     cfg.controllerProfile = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "controllerProfile", cfg.controllerProfile, path)), 0, VR_CTRL_PROF_COUNT - 1);
     cfg.stickDeadzone = std::clamp(ReadIniFloat("VR", "stickDeadzone", cfg.stickDeadzone, path), 0.0f, 0.35f);
+    cfg.steerNonLinearity = std::clamp(ReadIniFloat("VR", "steerNonLinearity", cfg.steerNonLinearity, path), 1.00f, 2.50f);
+    cfg.steerCap = std::clamp(ReadIniFloat("VR", "steerCap", cfg.steerCap, path), 0.20f, 1.00f);
     cfg.disableCarGlassReflections = (GetPrivateProfileIntA("VR", "disableCarGlassReflections", cfg.disableCarGlassReflections ? 1 : 0, path) != 0);
     cfg.fixCockpitAutoExposure = (GetPrivateProfileIntA("VR", "fixCockpitAutoExposure", cfg.fixCockpitAutoExposure ? 1 : 0, path) != 0);
     cfg.cockpitExposureBias = std::clamp(ReadIniFloat("VR", "cockpitExposureBias", cfg.cockpitExposureBias, path), -1.5f, 1.5f);
@@ -1472,6 +1583,40 @@ inline void LoadVRConfig() {
     cfg.ctrlBindRecenter = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindRecenter", cfg.ctrlBindRecenter, path)), 0, VR_CTRL_BTN_COUNT - 1);
     cfg.ctrlBindPreset = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindPreset", cfg.ctrlBindPreset, path)), 0, VR_CTRL_BTN_COUNT - 1);
     cfg.ctrlBindHandedness = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindHandedness", cfg.ctrlBindHandedness, path)), 0, VR_CTRL_BTN_COUNT - 1);
+    cfg.ctrlBindPeekHud = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindPeekHud", cfg.ctrlBindPeekHud, path)), 0, VR_CTRL_BTN_COUNT - 1);
+    cfg.ctrlBindPassthrough = std::clamp(static_cast<int>(GetPrivateProfileIntA("VR", "ctrlBindPassthrough", cfg.ctrlBindPassthrough, path)), 0, VR_CTRL_BTN_COUNT - 1);
+    cfg.quickSetupCompleted = (GetPrivateProfileIntA("VR", "quickSetupCompleted", cfg.quickSetupCompleted ? 1 : 0, path) != 0);
+    cfg.randomLookMode = (GetPrivateProfileIntA("VR", "randomLookMode", cfg.randomLookMode ? 1 : 0, path) != 0);
+    cfg.enableChatHud = (GetPrivateProfileIntA("VR", "enableChatHud", cfg.enableChatHud ? 1 : 0, path) != 0);
+    cfg.chatAutoFade = (GetPrivateProfileIntA("VR", "chatAutoFade", cfg.chatAutoFade ? 1 : 0, path) != 0);
+    cfg.chatFadeSec = std::clamp(ReadIniFloat("VR", "chatFadeSec", cfg.chatFadeSec, path), 3.0f, 60.0f);
+    cfg.chatOpacity = std::clamp(ReadIniFloat("VR", "chatOpacity", cfg.chatOpacity, path), 0.25f, 1.00f);
+    {
+        HudPanelPose cp = GetDefaultChatPose();
+        cp.offX     = ReadIniFloat("VR", "chatOffX", cp.offX, path);
+        cp.offY     = ReadIniFloat("VR", "chatOffY", cp.offY, path);
+        cp.offZ     = ReadIniFloat("VR", "chatOffZ", cp.offZ, path);
+        cp.pitchDeg = ReadIniFloat("VR", "chatPitchDeg", cp.pitchDeg, path);
+        cp.yawDeg   = ReadIniFloat("VR", "chatYawDeg", cp.yawDeg, path);
+        cp.width    = ReadIniFloat("VR", "chatWidth", cp.width, path);
+        cfg.chatPose = ClampHudPanelPose(cp);
+    }
+    cfg.smEnableHitIndicator = (GetPrivateProfileIntA("VR", "smEnableHitIndicator", cfg.smEnableHitIndicator ? 1 : 0, path) != 0);
+    cfg.enableMrPassthrough = (GetPrivateProfileIntA("VR", "enableMrPassthrough", cfg.enableMrPassthrough ? 1 : 0, path) != 0);
+    cfg.mrPassthroughCockpitOnly = (GetPrivateProfileIntA("VR", "mrPassthroughCockpitOnly", cfg.mrPassthroughCockpitOnly ? 1 : 0, path) != 0);
+    {
+        HudPanelPose pp = GetDefaultPassthroughPose();
+        pp.offX     = ReadIniFloat("VR", "mrPtOffX", pp.offX, path);
+        pp.offY     = ReadIniFloat("VR", "mrPtOffY", pp.offY, path);
+        pp.offZ     = ReadIniFloat("VR", "mrPtOffZ", pp.offZ, path);
+        pp.pitchDeg = ReadIniFloat("VR", "mrPtPitchDeg", pp.pitchDeg, path);
+        pp.yawDeg   = ReadIniFloat("VR", "mrPtYawDeg", pp.yawDeg, path);
+        pp.width    = ReadIniFloat("VR", "mrPtWidth", pp.width, path);
+        cfg.mrPassthroughPose = ClampHudPanelPose(pp);
+    }
+    cfg.mrPassthroughHeight = std::clamp(ReadIniFloat("VR", "mrPassthroughHeight", cfg.mrPassthroughHeight, path), 0.12f, 0.85f);
+    cfg.mrPassthroughFeather = std::clamp(ReadIniFloat("VR", "mrPassthroughFeather", cfg.mrPassthroughFeather, path), 0.01f, 0.20f);
+    cfg.mrPassthroughOpacity = std::clamp(ReadIniFloat("VR", "mrPassthroughOpacity", cfg.mrPassthroughOpacity, path), 0.20f, 1.00f);
 
     cfg.tmvsEnabled = (GetPrivateProfileIntA("TMVS", "enabled", cfg.tmvsEnabled ? 1 : 0, path) != 0);
     cfg.tmvsVrQuality = std::clamp(static_cast<int>(GetPrivateProfileIntA("TMVS", "vrQuality", cfg.tmvsVrQuality, path)), 0, 2);
@@ -1502,6 +1647,7 @@ inline void LoadVRConfig() {
     cfg.rtxLocalSpec = std::clamp(ReadIniFloat("RTX", "localSpec", cfg.rtxLocalSpec, path), 0.0f, 2.0f);
     cfg.rtxFoliageGlow = std::clamp(ReadIniFloat("RTX", "foliageGlow", cfg.rtxFoliageGlow, path), 0.0f, 1.5f);
     cfg.rtxAtmoGlow = std::clamp(ReadIniFloat("RTX", "atmoGlow", cfg.rtxAtmoGlow, path), 0.0f, 1.5f);
+    cfg.rtxWaterReflections = (GetPrivateProfileIntA("RTX", "waterReflections", cfg.rtxWaterReflections ? 1 : 0, path) != 0);
 
     InitDefaultKeybinds(cfg.keybinds);
     for (int i = 0; i < HK_COUNT; ++i) {
@@ -1553,6 +1699,7 @@ inline void LoadVRConfig() {
     }
 
     cfg.modeProfiles.clear();
+    cfg.modeLooks.clear();
     cfg.hadSavedProfilesOnLoad = false;
     std::vector<char> secBuf(65536, '\0');
     DWORD secLen = GetPrivateProfileSectionNamesA(secBuf.data(), static_cast<DWORD>(secBuf.size()), path);
@@ -1565,6 +1712,19 @@ inline void LoadVRConfig() {
                     cfg.modeProfiles[key] = ReadModeProfileSectionIni(cur, cfg, path);
                     if (key != "Default") {
                         cfg.hadSavedProfilesOnLoad = true;
+                    }
+                }
+            } else if (_strnicmp(cur, "Look.", 5) == 0) {
+                std::string key = SanitizeProfileKey(cur + 5);
+                if (!key.empty()) {
+                    char codeBuf[4096] = {};
+                    GetPrivateProfileStringA(cur, "tmvsCode", "", codeBuf, sizeof(codeBuf), path);
+                    if (codeBuf[0] != '\0') {
+                        ModeLookProfile lp{};
+                        lp.hasSaved = true;
+                        lp.tmvsCode = codeBuf;
+                        lp.rtxStylePreset = std::clamp(static_cast<int>(GetPrivateProfileIntA(cur, "rtxStylePreset", VR_RTX_STYLE_PHOTOREAL, path)), 0, VR_RTX_STYLE_COUNT - 1);
+                        cfg.modeLooks[key] = lp;
                     }
                 }
             }

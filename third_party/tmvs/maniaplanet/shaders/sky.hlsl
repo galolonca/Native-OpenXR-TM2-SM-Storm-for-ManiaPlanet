@@ -908,6 +908,53 @@ float4 PS_SkyEnv360(VSOut i) : SV_Target
         c = lerp(c, luma(c) * float3(0.85, 0.9, 1.0), saturate(night * 1.6)) * lerp(1.0, 0.3, night);
     }
 
+    // Fast 6-step volumetric cloud reflection layer (t16 noise, u_Pass1.x = clouds active)
+    if (u_Clouds.x > 0.0 && u_Pass1.x > 0.5 && rd.y > 0.015)
+    {
+        float base = u_Clouds.z, thickness = u_Clouds.w;
+        float camY = u_UpView.w;
+        if (camY < base)
+        {
+            float t0 = (base - camY) / rd.y;
+            float t1 = min((base + thickness - camY) / rd.y, t0 + thickness * 4.5);
+            float dt = (t1 - t0) / 6.0;
+            float t = t0 + dt * 0.5;
+            float3 cam = cameraWorld();
+            float k = tmnfScale();
+            bool sunKnown = u_SunView.w > 0.5;
+            float3 sun = sunKnown ? u_SunWorld.xyz : float3(0, 1, 0);
+            float mu = dot(rd, sun);
+            float phase = (henyeyGreenstein(mu, 0.58) * 0.68 + henyeyGreenstein(mu, -0.22) * 0.32) * 4.0 * PI;
+            float day = sunKnown ? u_SunWorld.w : 0.2;
+            float sunsetWarm = smoothstep(0.32, 0.04, sun.y) * day;
+            float3 sunLight = lerp(u_SunColor.rgb / max(luma(u_SunColor.rgb), 0.1), float3(1.0, 0.62, 0.30), sunsetWarm * 0.55) * 1.85 * day;
+            float3 amb = u_SkyColor.rgb * 0.45 * (0.35 + 0.65 * day);
+            float trans = 1.0;
+            float3 scat = 0;
+            [unroll] for (int s = 0; s < 6; s++)
+            {
+                float3 pos = cam + rd * t;
+                float hf = (pos.y - base) / thickness;
+                float d = cloudShape(pos, hf);
+                if (d > 0.01)
+                {
+                    float3 lp = pos + sun * 180.0;
+                    float od = cloudShape(lp, (lp.y - base) / thickness) * 200.0;
+                    float lightT = max(exp(-od * 0.011), exp(-od * 0.003) * 0.38);
+                    float3 light = sunLight * lightT * phase + amb * lerp(0.45, 1.15, hf);
+                    float stepT = exp(-0.028 * d * dt);
+                    scat += trans * light * (1.0 - stepT);
+                    trans *= stepT;
+                }
+                t += dt;
+            }
+            float fade = exp(-t0 / 22000.0) * smoothstep(0.015, 0.08, rd.y);
+            float night = u_Sky.y;
+            float3 cCloud = scat * fade * k * lerp(1.0, 0.45, night);
+            c = c * lerp(1.0, lerp(1.0, trans, fade), u_Clouds.x) + cCloud * u_Clouds.x;
+        }
+    }
+
     if (rd.y < -0.02) c *= lerp(1.0, 0.25, smoothstep(-0.02, -0.35, rd.y));
     return float4(clamp(c, 0.0, 12.0), 1.0);
 }
@@ -1002,7 +1049,8 @@ float4 PS_Clouds(VSOut i) : SV_Target
     // Dual-lobe phase: bright silver lining towards the sun, some back scattering.
     float phase = (henyeyGreenstein(mu, 0.6) * 0.7 + henyeyGreenstein(mu, -0.2) * 0.3) * 4.0 * PI;
     float day = sunKnown ? u_SunWorld.w : 0.2;
-    float3 sunLight = u_SunColor.rgb / max(luma(u_SunColor.rgb), 0.1) * 1.8 * day;
+    float sunsetWarm = smoothstep(0.32, 0.04, sun.y) * day;
+    float3 sunLight = lerp(u_SunColor.rgb / max(luma(u_SunColor.rgb), 0.1), float3(1.0, 0.62, 0.28), sunsetWarm * 0.55) * 1.95 * day;
     // In TMNF units like the rest of the light here.
     float4 skyAvg = t0_tex(float2(0.5, 0.5));
     float3 ambient = lerp(skyAvg.rgb / k, u_SkyColor.rgb * 0.45, 0.5) * (0.35 + 0.65 * day);

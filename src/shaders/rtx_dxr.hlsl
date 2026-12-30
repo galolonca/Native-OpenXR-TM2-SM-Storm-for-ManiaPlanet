@@ -4,13 +4,13 @@
 //   - CS_DxrBuildMesh: 320x180 G-buffer triangle mesh (Slot 0 live dynamic + Slots 1..3 static history)
 //   - CS_DxrTrace: RT sun shadow + contact AO + 32-light RIS direct emissive + multi-bounce GI + GGX rough reflections
 
+#include "rtx_common.hlsli"
+
 #define MAX_MESH_W          320
 #define MAX_MESH_H          180
 #define MAX_VERTS           (MAX_MESH_W * MAX_MESH_H)
 #define MAX_INDICES         ((MAX_MESH_W - 1) * (MAX_MESH_H - 1) * 6)
 #define MAX_EMISSIVE_LIGHTS 32
-static const float kSkyZ = 50000.0;
-static const float kPi = 3.14159265;
 
 struct SurfAttr
 {
@@ -48,12 +48,27 @@ cbuffer DxrCB : register(b0)
     float4 g_rtxStyle;      // x = clearcoat, y = roadSheen, z = localSpec, w = foliageGlow
     float4 g_rtxStyle2;     // x = wetAsphalt, y = specOcclusion, z = atmoGlow, w = stylePreset
     float4 g_reflParams;    // x = reflW, y = reflH, z = 1/reflW, w = 1/reflH
-    float4 g_reflControl;   // x = reflectQuality (0=Low, 1=Medium, 2=High), yzw = pad
+    float4 g_reflControl;   // x = reflectQuality (0=Low, 1=Medium, 2=High), y = isDualEyeVr, z = eye0ReflReprojValid, w = pad
+    float4 g_eye0W2C0;      // Eye 0 W2C row 0 (OR prevRadOrigin.xyz + prevCacheOk in scroll cb)
+    float4 g_eye0W2C1;      // Eye 0 W2C row 1 (OR eye0DxrSnapValid in inject cb)
+    float4 g_eye0W2C2;      // Eye 0 W2C row 2
+    float4 g_eye0Proj;      // Eye 0 P00, P11, P20, P21
+    float4 g_radCacheOrigin; // xyz = snapped int origin, w = cellSize (2.0f)
+    float4 g_rtx2Flags;     // x = eye0ReprojValid, y = hasAtlas, z = hasRadCache, w = prevCacheValid
 };
 
-float2 uvToNdc(float2 uv) { return float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); }
-float2 ndcToUV(float2 ndc) { return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5); }
-float luma3(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+#define RAD_X 64
+#define RAD_Y 32
+#define RAD_Z 64
+static const float3 kRadDims = float3(RAD_X, RAD_Y, RAD_Z);
+static const float3 kHalfRad = float3(RAD_X * 0.5, RAD_Y * 0.5, RAD_Z * 0.5);
+
+int3 radToroidalAddr(int3 worldCell)
+{
+    int3 d = int3(RAD_X, RAD_Y, RAD_Z);
+    return ((worldCell % d) + d) % d;
+}
+
 float3 camWorld() { return float3(g_viewToW0.w, g_viewToW1.w, g_viewToW2.w); }
 float3 viewPosFromUVZ(float2 uv, float z)
 {
@@ -78,24 +93,6 @@ float3 worldNormalFromView(float3 nView)
     return nw * rsqrt(max(dot(nw, nw), 1e-8));
 }
 
-float ign(float2 pixel, float frame)
-{
-    pixel += frame * 5.588238;
-    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
-}
-
-float2 r2Seq(float idx)
-{
-    return frac(float2(0.5, 0.5) + idx * float2(0.7548776662, 0.5698402909));
-}
-
-void buildOrthonormalBasis(float3 n, out float3 t, out float3 b)
-{
-    float3 up = abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
-    t = normalize(cross(up, n));
-    b = cross(n, t);
-}
-
 float3 sampleGGX(float3 n, float rough, float u1, float u2)
 {
     float a = max(rough * rough, 0.0009);
@@ -111,20 +108,7 @@ float3 sampleGGX(float3 n, float rough, float u1, float u2)
 
 float3 evalSkyDome(float3 dir)
 {
-    float up = saturate(dir.y * 0.5 + 0.5);
-    float night = saturate(g_carUpAndNight.w);
-    float dayVis = lerp(1.0, 0.06, night) * lerp(0.18, 1.0, saturate(g_sunWorld.w));
-    float3 dayHoriz = g_skyColor.rgb * 0.85 * dayVis;
-    float3 dayZenith = (g_skyColor.rgb * 0.72 + float3(0.02, 0.04, 0.09)) * dayVis;
-    float3 horizon = lerp(float3(0.012, 0.016, 0.028), dayHoriz, 1.0 - night);
-    float3 zenith = lerp(float3(0.004, 0.007, 0.016), dayZenith, 1.0 - night);
-    float3 col = lerp(horizon, zenith, pow(up, 0.65));
-    if (g_sunWorld.w > 0.02 && night < 0.85)
-    {
-        float sd = saturate(dot(normalize(dir), normalize(g_sunWorld.xyz)));
-        col += g_sunColor.rgb * (pow(sd, 64.0) * 1.4 + pow(sd, 8.0) * 0.18) * g_sunWorld.w * (1.0 - night);
-    }
-    return col * max(g_skyColor.w * 0.45, 0.35);
+    return evalSkyDomeCommon(dir, g_skyColor.rgb, g_skyColor.w, g_sunWorld, g_sunColor.rgb, g_carUpAndNight.w);
 }
 
 bool isDynamicExcluded(float3 wPos, float viewZ)
@@ -418,22 +402,126 @@ void CS_DxrBuildMesh(uint3 tid : SV_DispatchThreadID)
 }
 
 // =================================================================================
+// 1b. CS_DxrScrollCache & CS_DxrInjectCache: toroidal 64x32x64 3D World Radiance Cache
+//     (recursive multi-bounce GI, energy-conserving 2..4 bounces, zero car trails)
+// =================================================================================
+Texture3D<float4>   g_radSrc3D : register(t0);
+RWTexture3D<float4> g_radDst3D : register(u0);
+
+[numthreads(4, 4, 4)]
+void CS_DxrScrollCache(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= RAD_X || tid.y >= RAD_Y || tid.z >= RAD_Z) return;
+
+    int3 origin = int3(round(g_radCacheOrigin.xyz));
+    int3 prevOrigin = int3(round(g_eye0W2C0.xyz));
+    int3 halfG = int3(RAD_X / 2, RAD_Y / 2, RAD_Z / 2);
+
+    int3 worldCell = origin - halfG + int3(tid);
+    int3 addr = radToroidalAddr(worldCell);
+
+    bool insidePrev = (g_eye0W2C0.w > 0.5) &&
+                      all(worldCell >= (prevOrigin - halfG)) &&
+                      all(worldCell <  (prevOrigin + halfG));
+    if (!insidePrev)
+    {
+        g_radDst3D[addr] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4 v = g_radSrc3D.Load(int4(addr, 0));
+    float cellSz = max(g_radCacheOrigin.w, 0.5);
+    float3 wCenter = (float3(worldCell) + 0.5) * cellSz;
+    float decay = 0.86;
+    if (g_bhParams.z > 0.5)
+    {
+        float3 d = wCenter - g_carInfo.xyz;
+        if (dot(d, d) < (4.8 * 4.8)) decay = 0.42;
+    }
+    v.rgb *= decay;
+    v.a *= decay;
+    if (v.a < 0.01) v = float4(0.0, 0.0, 0.0, 0.0);
+    g_radDst3D[addr] = v;
+}
+
+Texture2D<float4> g_rcNdInj     : register(t0);
+Texture2D<float4> g_rcColInj    : register(t1);
+Texture2D<float4> g_rcPrevGiInj : register(t2);
+
+[numthreads(8, 8, 1)]
+void CS_DxrInjectCache(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 px = tid.xy * 2u;
+    uint hw = (uint)g_halfParams.x;
+    uint hh = (uint)g_halfParams.y;
+    if (px.x >= hw || px.y >= hh) return;
+
+    int2 maxHalf = int2(max((int)hw - 1, 0), max((int)hh - 1, 0));
+    bool found = false;
+    float bestLuma = -1.0;
+    float bestZ = kSkyZ;
+    int2 bestPx = int2(px);
+    float3 bestCol = 0.0;
+    bool hasPrevGi = (g_eye0W2C1.x > 0.5);
+
+    [unroll] for (int oy = 0; oy < 2; ++oy)
+    {
+        [unroll] for (int ox = 0; ox < 2; ++ox)
+        {
+            int2 sp = clamp(int2(px) + int2(ox, oy), int2(0, 0), maxHalf);
+            float z = g_rcNdInj.Load(int3(sp, 0)).w;
+            if (z < kSkyZ && z > 0.15)
+            {
+                float4 c4 = g_rcColInj.Load(int3(sp, 0));
+                float3 col = clamp(c4.rgb, 0.0, 12.0);
+                if (hasPrevGi)
+                {
+                    col += clamp(g_rcPrevGiInj.Load(int3(sp, 0)).rgb, 0.0, 8.0) * 0.42;
+                }
+                col = min(col * lerp(1.0, 2.0, saturate(c4.a)), 12.0);
+                float lum = luma3(col);
+                if (!found || lum > bestLuma + 0.02 || (abs(lum - bestLuma) <= 0.02 && z < bestZ))
+                {
+                    found = true;
+                    bestLuma = lum;
+                    bestZ = z;
+                    bestPx = sp;
+                    bestCol = col;
+                }
+            }
+        }
+    }
+    if (!found) return;
+
+    float2 uv = (float2(bestPx) + 0.5) * g_halfParams.zw;
+    float3 wPos = worldFromUVZ(uv, bestZ);
+    float cellSz = max(g_radCacheOrigin.w, 0.5);
+    int3 origin = int3(round(g_radCacheOrigin.xyz));
+    int3 halfG = int3(RAD_X / 2, RAD_Y / 2, RAD_Z / 2);
+    int3 worldCell = int3(floor(wPos / cellSz));
+    if (any(worldCell < (origin - halfG)) || any(worldCell >= (origin + halfG))) return;
+
+    int3 addr = radToroidalAddr(worldCell);
+    g_radDst3D[addr] = float4(clamp(bestCol, 0.0, 12.0), 0.94);
+}
+
+// =================================================================================
 // 2. CS_DxrTrace: true hardware DXR Tier 1.1 inline RayQuery against TLAS
 // =================================================================================
 struct WorldVert
 {
     float3 pos;
-    float  pad0;
+    float  u;
     float3 nrm;
-    float  pad1;
+    float  v;
 };
 
 struct WorldGeoDesc
 {
     uint   vtxOffset;
     uint   idxOffset;
-    uint   flags;
-    uint   pad;
+    uint   flags;      // bit0=ready, bit1=dyn, bit2=realAlbedo, bit3=alphaCutout, bit4=hasAtlasTile
+    uint   atlasTile;
     float4 baseAlbedo;
 };
 
@@ -450,17 +538,93 @@ StructuredBuffer<WorldGeoDesc>    g_worldGeoDesc : register(t9);
 StructuredBuffer<WorldVert>       g_dynVerts     : register(t10);
 StructuredBuffer<uint>            g_dynIndices   : register(t11);
 Texture2D<float4>                 g_skyEnv360    : register(t12);
+Texture2D<float4>                 g_diffuseAtlas : register(t13);
+Texture3D<float4>                 g_radCache3D   : register(t14);
+Texture2D<float4>                 g_eye0Nd       : register(t15);
+Texture2D<float4>                 g_eye0Gi       : register(t16);
+Texture2D<float4>                 g_eye0Vis      : register(t17);
 SamplerState                      g_skySamp      : register(s0);
+SamplerState                      g_atlasSamp    : register(s1);
+SamplerState                      g_radSamp      : register(s2);
 RWTexture2D<float4>               g_giOut        : register(u0);
 RWTexture2D<float4>               g_reflOut      : register(u1);
 RWTexture2D<float4>               g_headVisOut   : register(u2);
 
-float2 dirToEquirectUV(float3 d)
+float4 sampleRadCache(float3 worldPos)
 {
-    d = d * rsqrt(max(dot(d, d), 1e-8));
-    float u = atan2(d.x, d.z) * (1.0 / (2.0 * kPi)) + 0.5;
-    float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) * (1.0 / kPi);
-    return float2(frac(u), clamp(v, 0.004, 0.996));
+    if (g_rtx2Flags.z < 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float cellSz = max(g_radCacheOrigin.w, 0.5);
+    float3 rel = (worldPos / cellSz) - (g_radCacheOrigin.xyz - kHalfRad);
+    float3 nrm = rel / kRadDims;
+    if (any(nrm < 0.02) || any(nrm > 0.98)) return float4(0.0, 0.0, 0.0, 0.0);
+    float edge = min(min(min(nrm.x, 1.0 - nrm.x), min(nrm.y, 1.0 - nrm.y)), min(nrm.z, 1.0 - nrm.z));
+    float fade = smoothstep(0.02, 0.14, edge);
+    float3 uvw = frac(worldPos / (cellSz * kRadDims));
+    float4 c = g_radCache3D.SampleLevel(g_radSamp, uvw, 0);
+    return float4(isfinite(c.x + c.y + c.z) ? clamp(c.rgb, 0.0, 12.0) : 0.0, saturate(c.a) * fade);
+}
+
+float3 fetchHitAlbedo(uint instId, uint primIdx, float2 bary, out bool outHasTex)
+{
+    outHasTex = false;
+    if (instId >= 0x20000u) return float3(0.42, 0.42, 0.46);
+    if (instId < 0x10000u) return float3(0.45, 0.45, 0.45);
+    WorldGeoDesc gd = g_worldGeoDesc[instId - 0x10000u];
+    float3 base = gd.baseAlbedo.rgb;
+    if ((gd.flags & 16u) != 0u && g_rtx2Flags.y > 0.5)
+    {
+        float w0 = saturate(1.0 - bary.x - bary.y);
+        uint i0 = g_worldIndices[gd.idxOffset + primIdx * 3u + 0u];
+        uint i1 = g_worldIndices[gd.idxOffset + primIdx * 3u + 1u];
+        uint i2 = g_worldIndices[gd.idxOffset + primIdx * 3u + 2u];
+        WorldVert v0 = g_worldVerts[gd.vtxOffset + i0];
+        WorldVert v1 = g_worldVerts[gd.vtxOffset + i1];
+        WorldVert v2 = g_worldVerts[gd.vtxOffset + i2];
+        float2 uv = float2(v0.u * w0 + v1.u * bary.x + v2.u * bary.y,
+                           v0.v * w0 + v1.v * bary.x + v2.v * bary.y);
+        uint2 tileXY = uint2(gd.atlasTile & 31u, gd.atlasTile >> 5u);
+        float2 atlasUv = (float2(tileXY) * 64.0 + 2.0 + frac(uv) * 60.0) * (1.0 / 2048.0);
+        float3 texSrgb = g_diffuseAtlas.SampleLevel(g_atlasSamp, atlasUv, 0).rgb;
+        float3 texLin = texSrgb * texSrgb;
+        if (all(isfinite(texLin)))
+        {
+            outHasTex = true;
+            return clamp(lerp(base, texLin, 0.90), 0.015, 1.5);
+        }
+    }
+    return base;
+}
+
+float3 evalOffscreenWorldLights(float3 hitPos, float3 hNrm)
+{
+    int lightCount = clamp((int)round(g_worldFlags.w), 0, 8);
+    float3 acc = 0.0;
+    [loop] for (int li = 0; li < lightCount; ++li)
+    {
+        WorldLight L = g_lightListR[li];
+        if (L.colorAndRange.w <= 0.1) continue;
+        float lightRad = abs(L.posAndRadius.w);
+        float3 toL = L.posAndRadius.xyz - hitPos;
+        float dist2 = dot(toL, toL);
+        float range = max(L.colorAndRange.w, 1.0);
+        if (dist2 > range * range) continue;
+        float dist = sqrt(max(dist2, 1e-6));
+        if (dist < max(lightRad * 0.35, 0.25)) continue;
+        float3 lDir = toL / dist;
+        float ndl = saturate(dot(hNrm, lDir));
+        if (ndl <= 0.01) continue;
+        float cone = 1.0;
+        if (L.dirAndCosCone.w > -1.5)
+        {
+            cone = smoothstep(L.dirAndCosCone.w, min(L.dirAndCosCone.w + 0.14, 0.995), dot(-lDir, L.dirAndCosCone.xyz));
+            if (cone <= 0.002) continue;
+        }
+        float rr = dist / range;
+        float reach = saturate(1.0 - rr * rr);
+        reach *= reach;
+        acc += L.colorAndRange.rgb * (cone * reach * ndl / (dist2 + lightRad * lightRad + 0.45)) * 0.78;
+    }
+    return min(acc, 6.0);
 }
 
 float3 sampleSkyEnv360(float3 dir)
@@ -561,7 +725,7 @@ float3 shadeRayHit(uint instId, uint primIdx, float2 bary, float hitT,
         }
     }
 
-    // Off-screen / behind-camera hit: shade analytically using real prototype linear albedo + live sun/BH/sky
+    // Off-screen / behind-camera hit: cached base albedo + 3D world radiance cache + live sun/BH/sky
     float3 albedo = (instId >= 0x20000u) ? float3(0.42, 0.42, 0.46)
                                          : g_worldGeoDesc[instId - 0x10000u].baseAlbedo.rgb;
     float night = saturate(g_carUpAndNight.w);
@@ -576,12 +740,14 @@ float3 shadeRayHit(uint instId, uint primIdx, float2 bary, float hitT,
                        0.5 + 0.5 * hNrm.y);
     float3 sun = hasBh ? (bhRad * ndl) : (g_sunColor.rgb * (ndl * sunVis * g_sunWorld.w * (1.0 - night) * 1.05));
     float styleRich = (g_rtxStyle2.w > 0.5) ? lerp(0.92, 1.18, saturate(hNrm.y * 0.5 + 0.5)) : 1.0;
-    return clamp(albedo * (hemi + sun * styleRich) * max(g_skyColor.w * 0.45, 0.35), 0.0, 12.0);
+    float4 rc = sampleRadCache(hitPos + hNrm * 0.45);
+    float3 multiBounce = rc.rgb * rc.a * 0.48;
+    return clamp(albedo * (hemi + sun * styleRich + multiBounce) * max(g_skyColor.w * 0.45, 0.35), 0.0, 12.0);
 }
 
 float3 shadeRayHitRefl(uint instId, uint primIdx, float2 bary, float hitT,
                        float3 rayOrigin, float3 rayDir, float3x4 o2w,
-                       uint reflW, uint reflH, bool isCarPx,
+                       uint reflW, uint reflH, bool isCarPx, float matRough,
                        Texture2D<float4> texNdRefl, Texture2D<float4> texColRefl)
 {
     if (instId < 0x10000u)
@@ -619,65 +785,40 @@ float3 shadeRayHitRefl(uint instId, uint primIdx, float2 bary, float hitT,
         }
     }
 
-    // Off-screen / behind-camera hit: analytic shading blended toward 360° sky env to eliminate flat untextured triangle blobs
-    float3 albedo = (instId >= 0x20000u) ? float3(0.42, 0.42, 0.46)
-                                         : g_worldGeoDesc[instId - 0x10000u].baseAlbedo.rgb;
+    // Off-screen / behind-camera hit: textured atlas albedo only on car/glossy hits; base albedo on rough hits
+    bool hasTex = false;
+    float3 albedo = (isCarPx || matRough < 0.25)
+        ? fetchHitAlbedo(instId, primIdx, bary, hasTex)
+        : ((instId >= 0x20000u) ? float3(0.42, 0.42, 0.46)
+                                : g_worldGeoDesc[instId - 0x10000u].baseAlbedo.rgb);
     float night = saturate(g_carUpAndNight.w);
     float dayVis = lerp(1.0, 0.06, night) * lerp(0.18, 1.0, saturate(g_sunWorld.w));
+
+    float upVis = smoothstep(-0.18, 0.32, hNrm.y);
     float3 baseHemi = g_skyColor.rgb * 0.58 * dayVis + float3(0.05, 0.06, 0.08) * dayVis;
     float3 skyHemi = sampleSkyEnv360(hNrm) * 0.55;
-    float3 hemi = lerp(float3(0.014, 0.020, 0.036),
+    float3 hemi = lerp(float3(0.012, 0.018, 0.032),
                        lerp(baseHemi, skyHemi, (g_rtxControl.w > 0.5) ? 0.65 : 0.0),
                        0.5 + 0.5 * hNrm.y);
-    float3 sun = hasBh ? (bhRad * ndl) : (g_sunColor.rgb * (ndl * g_sunWorld.w * (1.0 - night) * 1.05));
-    float styleRich = (g_rtxStyle2.w > 0.5) ? lerp(0.92, 1.18, saturate(hNrm.y * 0.5 + 0.5)) : 1.0;
-    float3 analytic = albedo * (hemi + sun * styleRich) * max(g_skyColor.w * 0.45, 0.35);
+    // Darken ambient slightly on downward/occluded surfaces without tracing a secondary shadow ray
+    hemi *= lerp(0.50, 1.0, upVis);
+    float3 sun = hasBh ? (bhRad * ndl) : (g_sunColor.rgb * (ndl * g_sunWorld.w * (1.0 - night) * 1.15));
+    bool allowOffscreenLights = (hitT < 38.0) && (g_reflControl.y < 0.5 || isCarPx || matRough < 0.25);
+    float3 localL = allowOffscreenLights ? evalOffscreenWorldLights(hitPos, hNrm) : 0.0;
+    float4 rc = sampleRadCache(hitPos + hNrm * 0.45);
+    float3 analytic = albedo * (hemi + sun + localL + rc.rgb * rc.a * 0.55) * max(g_skyColor.w * 0.45, 0.35);
 
-    float skyFade = smoothstep(5.0, 18.0, hitT) * (isCarPx ? 0.68 : 0.48);
-    if (isCarPx) skyFade = max(skyFade, 0.22);
-    float3 envCol = sampleSkyEnv360(rayDir);
-    float horizTint = lerp(0.58, 1.0, smoothstep(-0.15, 0.20, rayDir.y));
-    return clamp(lerp(analytic, envCol * horizTint, skyFade), 0.0, 12.0);
-}
-
-float3 evalLocalLightSpec(float3 n, float3 viewDir, float3 lDir, float roughness, float envRefl,
-                          bool isCarPx, float clearcoat, float lightRad)
-{
-    float ndl = saturate(dot(n, lDir));
-    if (ndl <= 0.005) return 0.0;
-    float3 V = -viewDir;
-    float ndv = saturate(dot(n, V));
-    if (ndv <= 0.005) return 0.0;
-    float3 H = V + lDir;
-    float hLen2 = dot(H, H);
-    if (hLen2 < 1e-6) return 0.0;
-    H *= rsqrt(hLen2);
-    float ndh = saturate(dot(n, H));
-
-    float effR = clamp(roughness + saturate(lightRad * 0.04) * 0.14, 0.055, 0.96);
-    float a = max(effR * effR, 0.003);
-    float a2 = a * a;
-    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    float D = a2 / max(kPi * denom * denom, 1e-5);
-    float F0 = max(envRefl, 0.04);
-    float F = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, H)), 5.0);
-    float k = (effR + 1.0);
-    k = (k * k) * 0.125;
-    float gV = ndv / (ndv * (1.0 - k) + k);
-    float gL = ndl / (ndl * (1.0 - k) + k);
-    float spec = min(D * F * gV * gL * ndl, 6.0);
-
-    if (isCarPx && clearcoat > 0.01 && roughness < 0.42)
+    // True 360° textured hits keep full detail (no artificial 5m..18m washout!); only untextured hits gently blend toward sky env
+    float skyFade = hasTex
+        ? (smoothstep(42.0, 96.0, hitT) * 0.45)
+        : (smoothstep(10.0, 28.0, hitT) * (isCarPx ? 0.52 : 0.38));
+    if (skyFade > 0.005)
     {
-        float paintMask = smoothstep(0.42, 0.16, roughness) * saturate(clearcoat);
-        float aC = 0.055 * 0.055;
-        float aC2 = aC * aC;
-        float dC = ndh * ndh * (aC2 - 1.0) + 1.0;
-        float Dcc = aC2 / max(kPi * dC * dC, 1e-5);
-        float Fcc = 0.04 + 0.92 * pow(1.0 - saturate(dot(V, H)), 5.0);
-        spec += min(Dcc * Fcc * ndl * 0.35, 4.5) * paintMask;
+        float3 envCol = sampleSkyEnv360(rayDir);
+        float horizTint = lerp(0.55, 1.0, smoothstep(-0.15, 0.20, rayDir.y));
+        analytic = lerp(analytic, envCol * horizTint, skyFade);
     }
-    return spec.xxx;
+    return clamp(analytic, 0.0, 12.0);
 }
 
 float3 evalEnv(float3 dir, uint halfW, uint halfH)
@@ -777,12 +918,53 @@ void CS_DxrTrace(uint3 tid : SV_DispatchThreadID)
     }
     bool isThinFeature = (!isCarPx) && (discCnt >= 2 || (discCnt >= 1 && skyNbrCnt >= 1));
 
-    // 1. Hardware RT Sun/BlackHole Shadow + short grounded contact AO + dynamic car hit tag
+    // Stereo Eye 0 -> Eye 1 view-independent reprojection (skips ~88-92% of GI/shadow/AO/headlight rays on Eye 1!)
+    bool reprojOk = false;
+    float3 giRad = 0.0;
     float sunVis = 1.0;
     float aoVis = 1.0;
     float isDynHit = 0.0;
+    float headVis = 1.0;
+    float3 localSpecAcc = 0.0;
+    bool wantLocalSpec = (g_rtxStyle.z > 0.01);
+
+    if (g_rtx2Flags.x > 0.5)
+    {
+        float4 wp4 = float4(wPos, 1.0);
+        float3 e0v = float3(dot(wp4, g_eye0W2C0), dot(wp4, g_eye0W2C1), dot(wp4, g_eye0W2C2));
+        if (e0v.z > 0.15)
+        {
+            float2 e0uv = ndcToUV(float2(e0v.x * g_eye0Proj.x / e0v.z + g_eye0Proj.z,
+                                         e0v.y * g_eye0Proj.y / e0v.z + g_eye0Proj.w));
+            if (all(e0uv >= 0.002) && all(e0uv <= 0.998))
+            {
+                int2 e0px = clamp(int2(floor(e0uv * float2(halfW, halfH))), int2(0, 0), maxHalfCoord);
+                float4 e0Nd = g_eye0Nd.Load(int3(e0px, 0));
+                if (e0Nd.w > 0.05 && e0Nd.w < kSkyZ && abs(e0Nd.w - e0v.z) <= max(e0v.z * 0.03, 0.08))
+                {
+                    float3 nE0W = e0Nd.x * g_eye0W2C0.xyz +
+                                  e0Nd.y * g_eye0W2C1.xyz +
+                                  e0Nd.z * g_eye0W2C2.xyz;
+                    nE0W *= rsqrt(max(dot(nE0W, nE0W), 1e-8));
+                    if (dot(nE0W, wNrm) >= 0.94)
+                    {
+                        g_giOut[tid.xy] = g_eye0Gi.Load(int3(e0px, 0));
+                        g_headVisOut[tid.xy] = g_eye0Vis.Load(int3(e0px, 0));
+                        if (g_reflControl.x >= 0.5)
+                        {
+                            g_reflOut[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+                            return;
+                        }
+                        reprojOk = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Hardware RT Sun/BlackHole Shadow + short grounded contact AO + dynamic car hit tag
     float3 sBase = g_sunWorld.xyz * rsqrt(max(dot(g_sunWorld.xyz, g_sunWorld.xyz), 1e-6));
-    if (g_rtxParams.z > 0.01)
+    if (!reprojOk && g_rtxParams.z > 0.01)
     {
         if (g_sunWorld.w > 0.05 && dot(wNrm, sBase) > -0.10)
         {
@@ -898,10 +1080,7 @@ void CS_DxrTrace(uint3 tid : SV_DispatchThreadID)
     }
 
     // 2. Direct 3D World Lights (1 RIS ray max on all quality levels) + 1-ray Diffuse GI
-    float3 giRad = 0.0;
-    float3 localSpecAcc = 0.0;
-    bool wantLocalSpec = (g_rtxStyle.z > 0.01);
-    if (g_rtxParams.x > 0.01)
+    if (!reprojOk && g_rtxParams.x > 0.01)
     {
         int lightCount = clamp((int)round(g_worldFlags.w), 0, 64);
         if (lightCount > 0)
@@ -1126,7 +1305,7 @@ void CS_DxrTrace(uint3 tid : SV_DispatchThreadID)
                     reflRad = shadeRayHitRefl(rq.CommittedInstanceID(), rq.CommittedPrimitiveIndex(),
                                               rq.CommittedTriangleBarycentrics(), rq.CommittedRayT(),
                                               rRay.Origin, rRay.Direction, rq.CommittedObjectToWorld3x4(),
-                                              halfW, halfH, isCarPx, g_ndHalfTrace, g_colHalfTrace);
+                                              halfW, halfH, isCarPx, matRough, g_ndHalfTrace, g_colHalfTrace);
                     float maxReflLum = lerp(8.0, 1.8, smoothstep(0.06, 0.45, matRough));
                     float rLum = luma3(reflRad);
                     if (rLum > maxReflLum) reflRad *= (maxReflLum / rLum);
@@ -1148,8 +1327,7 @@ void CS_DxrTrace(uint3 tid : SV_DispatchThreadID)
     }
 
     // 4. Hardware RT-Shadowed Car Headlights (1 alternating ray/px, static world ONLY!)
-    float headVis = 1.0;
-    if (g_headlight1.w > 0.01)
+    if (!reprojOk && g_headlight1.w > 0.01)
     {
         float3 lampL = g_headlight0.xyz;
         float3 lampR = g_headlight1.xyz;
@@ -1177,53 +1355,146 @@ void CS_DxrTrace(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    g_giOut[tid.xy] = float4(clamp(giRad, 0.0, 12.0), aoVis);
+    if (!reprojOk)
+    {
+        g_giOut[tid.xy] = float4(clamp(giRad, 0.0, 12.0), aoVis);
+        g_headVisOut[tid.xy] = float4(headVis, sunVis, aoVis, isDynHit);
+    }
     g_reflOut[tid.xy] = float4(clamp(reflRad, 0.0, 14.0), reflConf);
-    g_headVisOut[tid.xy] = float4(headVis, sunVis, aoVis, isDynHit);
+}
+
+// =================================================================================
+// 2b. CS_DxrClassifyReflTiles: 8x8 tile classifier emitting active reflective tiles
+//     for ExecuteIndirect compaction (skips ~65-75% sky/matte tiles!)
+// =================================================================================
+Texture2D<float4>        g_ndReflCls    : register(t0);
+Texture2D<float4>        g_matReflCls   : register(t1);
+RWTexture2D<float4>      g_reflClsClear : register(u0);
+RWStructuredBuffer<uint> g_activeTilesW : register(u1);
+RWStructuredBuffer<uint> g_tileCountW   : register(u2);
+
+groupshared uint gs_anyReflTile;
+
+[numthreads(8, 8, 1)]
+void CS_DxrClassifyReflTiles(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
+{
+    if (gidx == 0u) gs_anyReflTile = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint reflW = (uint)g_reflParams.x;
+    uint reflH = (uint)g_reflParams.y;
+    bool needRefl = false;
+    if (tid.x < reflW && tid.y < reflH)
+    {
+        float4 nd = g_ndReflCls.Load(int3(tid.xy, 0));
+        if (nd.w < kSkyZ && nd.w > 0.05)
+        {
+            float4 mat = g_matReflCls.Load(int3(tid.xy, 0));
+            float envRefl = mat.r;
+            float matRough = clamp(mat.g, 0.03, 0.98);
+            bool isCarPx = (mat.a > 0.5);
+            bool skipRefl = (g_rtxParams.y <= 0.01) ||
+                            (!isCarPx && envRefl < 0.035 && matRough > 0.50) ||
+                            (envRefl < 0.025 && matRough > 0.58) ||
+                            (g_reflControl.y > 0.5 && !isCarPx && nd.w > 52.0 && matRough > 0.38 && envRefl < 0.14);
+            needRefl = !skipRefl;
+        }
+        if (!needRefl)
+        {
+            g_reflClsClear[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+    if (needRefl) InterlockedOr(gs_anyReflTile, 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gidx == 0u && gs_anyReflTile != 0u)
+    {
+        uint slot = 0u;
+        InterlockedAdd(g_tileCountW[0], 1u, slot);
+        if (slot < 65536u)
+        {
+            g_activeTilesW[slot] = (gid.x & 0xFFFFu) | ((gid.y & 0xFFFFu) << 16u);
+        }
+    }
 }
 
 // =================================================================================
 // 3. CS_DxrTraceRefl: High-res (1280p / 1920p native) deterministic-mirror + GGX DXR Reflections
-//    Same SRV layout as rsTrace (t0=TLAS, t1=ndRefl, t2=colRefl, t3..t4=allAttr/Indices, t5=matRefl,
-//    t6=lights, t7..t11=world/dyn mesh, t12=skyEnv360), u0=reflHiOut.
+//    Dispatched via ExecuteIndirect over compacted 8x8 active tiles (t15 = g_activeTilesR).
 // =================================================================================
-Texture2D<float4>   g_ndReflTrace  : register(t1);
-Texture2D<float4>   g_colReflTrace : register(t2);
-Texture2D<float4>   g_matReflTrace : register(t5);
-RWTexture2D<float4> g_reflHiOut    : register(u0);
+Texture2D<float4>      g_ndReflTrace  : register(t1);
+Texture2D<float4>      g_colReflTrace : register(t2);
+Texture2D<float4>      g_matReflTrace : register(t5);
+StructuredBuffer<uint> g_activeTilesR : register(t15);
+Texture2D<float4>      g_eye0NdRefl   : register(t16);
+Texture2D<float4>      g_eye0ReflHi   : register(t17);
+RWTexture2D<float4>    g_reflHiOut    : register(u0);
 
 [numthreads(8, 8, 1)]
-void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
+void CS_DxrTraceRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
+    uint packedTile = g_activeTilesR[gid.x];
+    uint2 px = uint2(packedTile & 0xFFFFu, packedTile >> 16u) * 8u + gtid.xy;
     uint reflW = (uint)g_reflParams.x;
     uint reflH = (uint)g_reflParams.y;
-    if (tid.x >= reflW || tid.y >= reflH) return;
+    if (px.x >= reflW || px.y >= reflH) return;
 
-    float4 nd = g_ndReflTrace.Load(int3(tid.xy, 0));
+    float4 nd = g_ndReflTrace.Load(int3(px, 0));
     if (nd.w >= kSkyZ || nd.w <= 0.05)
     {
-        g_reflHiOut[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        g_reflHiOut[px] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    float4 mat = g_matReflTrace.Load(int3(tid.xy, 0));
+    float4 mat = g_matReflTrace.Load(int3(px, 0));
     float envRefl = mat.r;
     float matRough = clamp(mat.g, 0.03, 0.98);
     bool isCarPx = (mat.a > 0.5);
     bool skipRefl = (g_rtxParams.y <= 0.01) ||
                     (!isCarPx && envRefl < 0.035 && matRough > 0.50) ||
-                    (envRefl < 0.025 && matRough > 0.58);
+                    (envRefl < 0.025 && matRough > 0.58) ||
+                    (g_reflControl.y > 0.5 && !isCarPx && nd.w > 52.0 && matRough > 0.38 && envRefl < 0.14);
     if (skipRefl)
     {
-        g_reflHiOut[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        g_reflHiOut[px] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    float2 uv = (float2(tid.xy) + 0.5) * g_reflParams.zw;
+    float2 uv = (float2(px) + 0.5) * g_reflParams.zw;
     float3 wPos = worldFromUVZ(uv, nd.w);
     float3 wNrm = worldNormalFromView(nd.xyz);
     float3 viewDir = normalize(wPos - camWorld());
     if (dot(wNrm, viewDir) > 0.0) wNrm = -wNrm;
+
+    // Eye 0 -> Eye 1 stereo reprojection for rough reflections ONLY (car paint, glass, puddles & water stay fresh per-eye!)
+    if (g_reflControl.z > 0.5 && !isCarPx && matRough >= 0.22)
+    {
+        float4 wp4 = float4(wPos, 1.0);
+        float3 e0v = float3(dot(wp4, g_eye0W2C0), dot(wp4, g_eye0W2C1), dot(wp4, g_eye0W2C2));
+        if (e0v.z > 0.15)
+        {
+            float2 e0uv = ndcToUV(float2(e0v.x * g_eye0Proj.x / e0v.z + g_eye0Proj.z,
+                                         e0v.y * g_eye0Proj.y / e0v.z + g_eye0Proj.w));
+            if (all(e0uv >= 0.002) && all(e0uv <= 0.998))
+            {
+                int2 maxReflC = int2(max((int)reflW - 1, 0), max((int)reflH - 1, 0));
+                int2 e0px = clamp(int2(floor(e0uv * float2(reflW, reflH))), int2(0, 0), maxReflC);
+                float4 e0Nd = g_eye0NdRefl.Load(int3(e0px, 0));
+                if (e0Nd.w > 0.05 && e0Nd.w < kSkyZ && abs(e0Nd.w - e0v.z) <= max(e0v.z * 0.03, 0.08))
+                {
+                    float3 nE0W = e0Nd.x * g_eye0W2C0.xyz +
+                                  e0Nd.y * g_eye0W2C1.xyz +
+                                  e0Nd.z * g_eye0W2C2.xyz;
+                    nE0W *= rsqrt(max(dot(nE0W, nE0W), 1e-8));
+                    if (dot(nE0W, wNrm) >= 0.94)
+                    {
+                        g_reflHiOut[px] = g_eye0ReflHi.Load(int3(e0px, 0));
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     bool real3d = (g_worldFlags.x > 0.5);
     uint shadowGiMask     = real3d ? 0x0Du : 0x0Fu;
@@ -1258,8 +1529,8 @@ void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
             float3 rDir = mirrorDir;
             if (matRough >= 0.14)
             {
-                float baseIgn  = ign(float2(tid.xy), frame);
-                float baseIgn2 = ign(float2(tid.xy) + float2(17.0, 31.0), frame + 7.0);
+                float baseIgn  = ign(float2(px), frame);
+                float baseIgn2 = ign(float2(px) + float2(17.0, 31.0), frame + 7.0);
                 float2 xi = frac(float2(baseIgn, baseIgn2) + r2Seq(frame * 2.0 + 9.0));
                 float3 H = sampleGGX(wNrm, matRough, xi.x, xi.y * 0.88);
                 float3 ggxDir = reflect(viewDir, H);
@@ -1282,7 +1553,7 @@ void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
                 reflRad = shadeRayHitRefl(rq.CommittedInstanceID(), rq.CommittedPrimitiveIndex(),
                                           rq.CommittedTriangleBarycentrics(), rq.CommittedRayT(),
                                           rRay.Origin, rRay.Direction, rq.CommittedObjectToWorld3x4(),
-                                          reflW, reflH, isCarPx, g_ndReflTrace, g_colReflTrace);
+                                          reflW, reflH, isCarPx, matRough, g_ndReflTrace, g_colReflTrace);
                 float maxReflLum = lerp(8.0, 1.8, smoothstep(0.06, 0.45, matRough));
                 float rLum = luma3(reflRad);
                 if (rLum > maxReflLum) reflRad *= (maxReflLum / rLum);
@@ -1297,7 +1568,7 @@ void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
     }
 
     // High-res RT-shadowed local-light GGX specular (deterministic car lights + best world light)
-    bool wantLocalSpec = (g_rtxStyle.z > 0.01);
+    bool wantLocalSpec = (g_rtxStyle.z > 0.01) && (nd.w <= 72.0) && (isCarPx || matRough <= 0.50);
     int lightCount = clamp((int)round(g_worldFlags.w), 0, 64);
     if (wantLocalSpec && lightCount > 0)
     {
@@ -1373,7 +1644,7 @@ void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
             }
         }
 
-        bool traceReflShadows = (g_reflControl.x >= 1.5);
+        bool traceReflShadows = (g_reflControl.x >= 1.5) && (g_reflControl.y < 0.5);
         if (traceReflShadows && bestCarIdx >= 0 && bestCarDist > 1.8 && bestCarDist > tMinTrace + 0.1)
         {
             RayDesc cRay;
@@ -1424,5 +1695,5 @@ void CS_DxrTraceRefl(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    g_reflHiOut[tid.xy] = float4(clamp(reflRad, 0.0, 14.0), reflConf);
+    g_reflHiOut[px] = float4(clamp(reflRad, 0.0, 14.0), reflConf);
 }

@@ -99,12 +99,18 @@ foreach ($v in $smaaVariants) {
 }
 
 # 1c. Experimental [EXP] 3D Voxel GI / Reflections + shared Denoiser & Composite (SM 5.0 via fxc.exe)
-$rtxVoxelHlsl = Join-Path $root 'src\shaders\rtx_voxel.hlsl'
+$rtxShdDir = Join-Path $root 'src\shaders'
+$rtxIncFiles = @(Get-ChildItem $rtxShdDir -Filter '*.hlsli' -ErrorAction SilentlyContinue)
+$rtxIncTime = ($rtxIncFiles | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
+
+$rtxVoxelHlsl = Join-Path $rtxShdDir 'rtx_voxel.hlsl'
 if (Test-Path $rtxVoxelHlsl) {
     $voxTime = (Get-Item $rtxVoxelHlsl).LastWriteTimeUtc
+    if ($rtxIncTime -and $rtxIncTime -gt $voxTime) { $voxTime = $rtxIncTime }
     $voxEntries = @(
         @{ Entry = 'VS_RtxFull';            Profile = 'vs_5_0' },
         @{ Entry = 'PS_SampleAvgColor';     Profile = 'ps_5_0' },
+        @{ Entry = 'PS_BlitAtlasTile';      Profile = 'ps_5_0' },
         @{ Entry = 'CS_RtxDownsampleLit';   Profile = 'cs_5_0' },
         @{ Entry = 'CS_VoxelScrollDecay';   Profile = 'cs_5_0' },
         @{ Entry = 'CS_VoxelInjectWorld3D'; Profile = 'cs_5_0' },
@@ -126,17 +132,18 @@ if (Test-Path $rtxVoxelHlsl) {
             continue
         }
         Write-Output "[RTX] fxc $($ve.Entry) ($($ve.Profile)) from rtx_voxel.hlsl"
-        & $fxc /nologo /O3 /T $ve.Profile /E $ve.Entry /Vn "g_$($ve.Entry)" /Fh $outHdr $rtxVoxelHlsl
+        & $fxc /nologo /O3 /I $rtxShdDir /T $ve.Profile /E $ve.Entry /Vn "g_$($ve.Entry)" /Fh $outHdr $rtxVoxelHlsl
         if ($LASTEXITCODE -ne 0) { throw "fxc failed for $($ve.Entry) in rtx_voxel.hlsl" }
         $compiledShaders++
     }
 }
 
 # 1d. Experimental [EXP] Hardware DXR Tier 1.1 Inline RayQuery (SM 6.5 via dxc.exe)
-$rtxDxrHlsl = Join-Path $root 'src\shaders\rtx_dxr.hlsl'
+$rtxDxrHlsl = Join-Path $rtxShdDir 'rtx_dxr.hlsl'
 if (Test-Path $rtxDxrHlsl) {
     $dxrTime = (Get-Item $rtxDxrHlsl).LastWriteTimeUtc
-    $dxrEntries = @('CS_DxrExtractLights', 'CS_DxrBuildMesh', 'CS_DxrTrace', 'CS_DxrTraceRefl')
+    if ($rtxIncTime -and $rtxIncTime -gt $dxrTime) { $dxrTime = $rtxIncTime }
+    $dxrEntries = @('CS_DxrExtractLights', 'CS_DxrBuildMesh', 'CS_DxrScrollCache', 'CS_DxrInjectCache', 'CS_DxrTrace', 'CS_DxrClassifyReflTiles', 'CS_DxrTraceRefl')
     foreach ($de in $dxrEntries) {
         $outHdr = Join-Path $shdOut "$de.h"
         if ((Test-Path $outHdr) -and ((Get-Item $outHdr).LastWriteTimeUtc -ge $dxrTime)) {
@@ -144,7 +151,7 @@ if (Test-Path $rtxDxrHlsl) {
             continue
         }
         Write-Output "[RTX] dxc $de (cs_6_5) from rtx_dxr.hlsl"
-        & $dxc -nologo -O3 -T cs_6_5 -E $de -Vn "g_$de" -Fh $outHdr $rtxDxrHlsl
+        & $dxc -nologo -O3 -I $rtxShdDir -T cs_6_5 -E $de -Vn "g_$de" -Fh $outHdr $rtxDxrHlsl
         if ($LASTEXITCODE -ne 0) { throw "dxc failed for $de in rtx_dxr.hlsl" }
         $compiledShaders++
     }

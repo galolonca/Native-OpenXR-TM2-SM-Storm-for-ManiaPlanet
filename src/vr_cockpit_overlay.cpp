@@ -299,10 +299,31 @@ bool VRCockpitOverlay::InitGdiResources() {
     m_fontTitle  = makeFont(18, FW_BOLD);
     m_fontRow    = makeFont(15, FW_SEMIBOLD);
     m_fontSmall  = makeFont(13, FW_NORMAL);
+
+    m_chatDC = CreateCompatibleDC(nullptr);
+    if (m_chatDC) {
+        BITMAPINFO cbmi{};
+        cbmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        cbmi.bmiHeader.biWidth = static_cast<LONG>(kChatW);
+        cbmi.bmiHeader.biHeight = -static_cast<LONG>(kChatH);
+        cbmi.bmiHeader.biPlanes = 1;
+        cbmi.bmiHeader.biBitCount = 32;
+        cbmi.bmiHeader.biCompression = BI_RGB;
+        m_chatBmp = CreateDIBSection(m_chatDC, &cbmi, DIB_RGB_COLORS, &m_chatPixels, nullptr, 0);
+        if (m_chatBmp && m_chatPixels) {
+            m_chatOldBmp = SelectObject(m_chatDC, m_chatBmp);
+        }
+        m_chatFont = makeFont(20, FW_SEMIBOLD);
+    }
     return true;
 }
 
 void VRCockpitOverlay::ReleaseGdiResources() {
+    if (m_chatFont)   { DeleteObject(m_chatFont);   m_chatFont = nullptr; }
+    if (m_chatDC && m_chatOldBmp) { SelectObject(m_chatDC, m_chatOldBmp); m_chatOldBmp = nullptr; }
+    if (m_chatBmp)    { DeleteObject(m_chatBmp);    m_chatBmp = nullptr; }
+    if (m_chatDC)     { DeleteDC(m_chatDC);         m_chatDC = nullptr; }
+    m_chatPixels = nullptr;
     if (m_fontSmall)  { DeleteObject(m_fontSmall);  m_fontSmall = nullptr; }
     if (m_fontRow)    { DeleteObject(m_fontRow);    m_fontRow = nullptr; }
     if (m_fontTitle)  { DeleteObject(m_fontTitle);  m_fontTitle = nullptr; }
@@ -406,10 +427,39 @@ bool VRCockpitOverlay::InitD3DResources() {
         if (FAILED(m_device->CreateShaderResourceView(m_slots[i].tex, &srvd, &m_slots[i].srvUnorm))) return false;
     }
 
+    // Chat HUD texture (768x416)
+    td.Width = kChatW;
+    td.Height = kChatH;
+    if (SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &m_chatTex)) && m_chatTex) {
+        srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        m_device->CreateShaderResourceView(m_chatTex, &srvd, &m_chatSrvSrgb);
+        srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        m_device->CreateShaderResourceView(m_chatTex, &srvd, &m_chatSrvUnorm);
+    }
+    m_chatLastSeq = 0xFFFFFFFFu;
+
+    // ShootMania Hit Indicator texture (384x384)
+    td.Width = kSmHitSize;
+    td.Height = kSmHitSize;
+    if (SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &m_smHitTex)) && m_smHitTex) {
+        srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        m_device->CreateShaderResourceView(m_smHitTex, &srvd, &m_smHitSrvSrgb);
+        srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        m_device->CreateShaderResourceView(m_smHitTex, &srvd, &m_smHitSrvUnorm);
+    }
+    m_smHitPixels.assign(size_t(kSmHitSize) * size_t(kSmHitSize), 0u);
+
     return true;
 }
 
 void VRCockpitOverlay::ReleaseD3DResources() {
+    if (m_smHitSrvUnorm) { m_smHitSrvUnorm->Release(); m_smHitSrvUnorm = nullptr; }
+    if (m_smHitSrvSrgb)  { m_smHitSrvSrgb->Release();  m_smHitSrvSrgb = nullptr; }
+    if (m_smHitTex)      { m_smHitTex->Release();      m_smHitTex = nullptr; }
+    if (m_chatSrvUnorm)  { m_chatSrvUnorm->Release();  m_chatSrvUnorm = nullptr; }
+    if (m_chatSrvSrgb)   { m_chatSrvSrgb->Release();   m_chatSrvSrgb = nullptr; }
+    if (m_chatTex)       { m_chatTex->Release();       m_chatTex = nullptr; }
+    m_smHitPixels.clear();
     for (int i = 0; i < kSlotCount; ++i) {
         if (m_slots[i].srvUnorm) { m_slots[i].srvUnorm->Release(); m_slots[i].srvUnorm = nullptr; }
         if (m_slots[i].srvSrgb)  { m_slots[i].srvSrgb->Release();  m_slots[i].srvSrgb = nullptr; }
@@ -1425,9 +1475,8 @@ void VRCockpitOverlay::DrawPerfMonitorCanvasLocked(const VRPerfMetrics& perf, bo
     ApplyRoundedCardAlphaAndUploadLocked(HUD_PANEL_COUNT + 1, 0.88f, false, false);
 }
 
-void VRCockpitOverlay::BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH, bool targetIsSrgb) {
-    if (slot < 0 || slot >= kSlotCount) return;
-    if (!m_context || !rtv || !m_vs || !m_ps || !m_slots[slot].tex || targetW == 0 || targetH == 0) return;
+void VRCockpitOverlay::BlitSrvToRTV(ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH) {
+    if (!m_context || !rtv || !srv || !m_vs || !m_ps || targetW == 0 || targetH == 0) return;
 
     OverlayStateBackup guard(m_context);
 
@@ -1455,11 +1504,16 @@ void VRCockpitOverlay::BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t
     m_context->HSSetShader(nullptr, nullptr, 0);
     m_context->DSSetShader(nullptr, nullptr, 0);
 
-    ID3D11ShaderResourceView* srv = targetIsSrgb ? m_slots[slot].srvSrgb : m_slots[slot].srvUnorm;
     m_context->PSSetShaderResources(0, 1, &srv);
     m_context->PSSetSamplers(0, 1, &m_sampler);
 
     m_context->Draw(3, 0);
+}
+
+void VRCockpitOverlay::BlitToRTV(int slot, ID3D11RenderTargetView* rtv, uint32_t targetW, uint32_t targetH, bool targetIsSrgb) {
+    if (slot < 0 || slot >= kSlotCount || !m_slots[slot].tex) return;
+    ID3D11ShaderResourceView* srv = targetIsSrgb ? m_slots[slot].srvSrgb : m_slots[slot].srvUnorm;
+    BlitSrvToRTV(srv, rtv, targetW, targetH);
 }
 
 bool VRCockpitOverlay::RenderRacePanelToRTV(int panelId,
@@ -2025,5 +2079,308 @@ bool VRCockpitOverlay::RenderSmPanelToRTV(int panelId,
     }
 
     BlitToRTV(panelId, targetRTV, targetW, targetH, targetIsSrgb);
+    return true;
+}
+
+namespace {
+int HexNib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+void DrawManiaFormattedLine(HDC hdc, HFONT font, int leftX, int rightX, int y, const char* utf8Line) {
+    if (!hdc || !font || !utf8Line) return;
+    HGDIOBJ oldF = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    struct Seg { COLORREF col; std::wstring text; };
+    std::vector<Seg> segs;
+    COLORREF curCol = RGB(232, 240, 250);
+    std::wstring curText;
+    auto flush = [&]() {
+        if (!curText.empty()) {
+            segs.push_back({ curCol, curText });
+            curText.clear();
+        }
+    };
+    const char* p = utf8Line;
+    while (*p != '\0') {
+        if (*p == '$') {
+            char next = p[1];
+            if (next == '$') {
+                curText.push_back(L'$');
+                p += 2;
+                continue;
+            }
+            if (next == 'z' || next == 'Z' || next == 'g' || next == 'G') {
+                flush();
+                curCol = RGB(232, 240, 250);
+                p += 2;
+                continue;
+            }
+            if (next == 'l' || next == 'L' || next == 'h' || next == 'H') {
+                p += 2;
+                if (*p == '[') {
+                    while (*p != '\0' && *p != ']') ++p;
+                    if (*p == ']') ++p;
+                }
+                continue;
+            }
+            int r = HexNib(next);
+            int g = (next != '\0') ? HexNib(p[2]) : -1;
+            int b = (next != '\0' && p[2] != '\0') ? HexNib(p[3]) : -1;
+            if (r >= 0 && g >= 0 && b >= 0) {
+                flush();
+                curCol = RGB(r * 17, g * 17, b * 17);
+                p += 4;
+                continue;
+            }
+            if (next != '\0') {
+                p += 2; // skip $s, $o, $i, $w, $n, $t, $m, etc.
+                continue;
+            }
+        }
+        // Decode one UTF-8 char
+        unsigned char c = static_cast<unsigned char>(*p);
+        wchar_t wc = L'?';
+        int adv = 1;
+        if (c < 0x80) {
+            wc = static_cast<wchar_t>(c);
+        } else if ((c & 0xE0) == 0xC0 && p[1]) {
+            wc = static_cast<wchar_t>(((c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F));
+            adv = 2;
+        } else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+            wc = static_cast<wchar_t>(((c & 0x0F) << 12) | ((static_cast<unsigned char>(p[1]) & 0x3F) << 6) | (static_cast<unsigned char>(p[2]) & 0x3F));
+            adv = 3;
+        } else if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            adv = 4;
+            wc = L'?';
+        }
+        if (wc >= 0x20 || wc == L'\t') curText.push_back(wc);
+        p += adv;
+    }
+    flush();
+
+    int x = leftX;
+    for (const auto& s : segs) {
+        if (x >= rightX) break;
+        SIZE sz{};
+        GetTextExtentPoint32W(hdc, s.text.c_str(), static_cast<int>(s.text.size()), &sz);
+        SetTextColor(hdc, s.col);
+        RECT rc{ x, y, rightX, y + 32 };
+        DrawTextW(hdc, s.text.c_str(), static_cast<int>(s.text.size()), &rc, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+        x += sz.cx;
+    }
+    SelectObject(hdc, oldF);
+}
+} // namespace
+
+bool VRCockpitOverlay::RenderChatPanelToRTV(ID3D11RenderTargetView* targetRTV,
+                                            uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                            const VRChatSnapshot& chat,
+                                            bool ru, bool repositioning,
+                                            float opacity, float fadeAlpha) {
+    if (!targetRTV || targetW == 0 || targetH == 0) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_device || !m_context || !m_chatTex || !m_chatDC || !m_chatPixels) return false;
+
+    const int opPct = std::clamp(static_cast<int>(std::lround(opacity * 100.0f)), 0, 100);
+    const int fdPct = std::clamp(static_cast<int>(std::lround(fadeAlpha * 100.0f)), 0, 100);
+    if (fdPct <= 1 && !repositioning) return false;
+
+    if (chat.seq != m_chatLastSeq || repositioning != m_chatLastRepos ||
+        ru != m_chatLastRu || opPct != m_chatLastOpacityPct || fdPct != m_chatLastFadePct) {
+        memset(m_chatPixels, 0, size_t(kChatW) * size_t(kChatH) * 4u);
+        RECT full{ 12, 12, static_cast<LONG>(kChatW) - 12, static_cast<LONG>(kChatH) - 12 };
+        DrawBox(m_chatDC, full, RGB(14, 22, 34),
+                repositioning ? RGB(64, 232, 168) : RGB(62, 128, 196), 16);
+        RECT hdr{ 26, 20, static_cast<LONG>(kChatW) - 26, 56 };
+        DrawStr(m_chatDC, m_fontTitle, hdr,
+                repositioning ? (ru ? L"ЧАТ VR  —  ПЕРЕМЕСТИТЕ И ОТПУСТИТЕ" : L"VR CHAT  —  GRAB & PLACE")
+                              : (ru ? L"ЧАТ СЕРВЕРА" : L"SERVER CHAT"),
+                repositioning ? RGB(130, 255, 210) : RGB(148, 208, 255),
+                DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+
+        const int startY = 66;
+        const int lineH = 52;
+        if (chat.lineCount <= 0) {
+            RECT emptyR{ 28, startY + 24, static_cast<LONG>(kChatW) - 28, startY + 140 };
+            DrawStr(m_chatDC, m_chatFont ? m_chatFont : m_fontRow, emptyR,
+                    repositioning ? (ru ? L"Здесь будут появляться сообщения чата (с поддержкой $цветных ников)."
+                                        : L"Online chat messages will appear here ($color codes supported).")
+                                  : (ru ? L"Нет сообщений" : L"No chat messages"),
+                    RGB(150, 174, 202), DT_WORDBREAK | DT_LEFT);
+        } else {
+            const int showCnt = (std::min)(chat.lineCount, 6);
+            const int firstIdx = chat.lineCount - showCnt;
+            for (int i = 0; i < showCnt; ++i) {
+                const int ly = startY + i * lineH;
+                RECT rowBg{ 24, ly + 2, static_cast<LONG>(kChatW) - 24, ly + lineH - 4 };
+                DrawBox(m_chatDC, rowBg, RGB(20, 32, 48), RGB(34, 52, 76), 8);
+                DrawManiaFormattedLine(m_chatDC, m_chatFont ? m_chatFont : m_fontRow,
+                                       36, static_cast<int>(kChatW) - 36, ly + 10,
+                                       chat.lines[firstIdx + i]);
+            }
+        }
+        GdiFlush();
+
+        // Premultiply rounded card alpha with opacity * fadeAlpha
+        uint32_t* px = static_cast<uint32_t*>(m_chatPixels);
+        const float effOp = std::clamp(opacity * fadeAlpha, 0.0f, 1.0f);
+        const float bgA = std::clamp((repositioning ? 0.90f : 0.80f) * effOp, 0.0f, 1.0f);
+        const int radius = 16;
+        const int x0 = 12, y0 = 12, x1 = static_cast<int>(kChatW) - 12, y1 = static_cast<int>(kChatH) - 12;
+        for (int y = 0; y < static_cast<int>(kChatH); ++y) {
+            for (int x = 0; x < static_cast<int>(kChatW); ++x) {
+                uint32_t c = px[y * kChatW + x];
+                uint32_t r = (c >> 16) & 0xFFu;
+                uint32_t g = (c >> 8) & 0xFFu;
+                uint32_t b = c & 0xFFu;
+                if (x < x0 || x >= x1 || y < y0 || y >= y1) {
+                    px[y * kChatW + x] = 0u;
+                    continue;
+                }
+                // Corner mask
+                int dx = 0, dy = 0;
+                if (x < x0 + radius) dx = (x0 + radius) - x;
+                else if (x >= x1 - radius) dx = x - (x1 - radius - 1);
+                if (y < y0 + radius) dy = (y0 + radius) - y;
+                else if (y >= y1 - radius) dy = y - (y1 - radius - 1);
+                float corner = 1.0f;
+                if (dx > 0 && dy > 0) {
+                    float d = std::sqrt(float(dx * dx + dy * dy));
+                    corner = std::clamp(float(radius) - d + 0.5f, 0.0f, 1.0f);
+                }
+                const bool isText = (r + g + b) > 120u;
+                const float a = (isText ? effOp : bgA) * corner;
+                const uint32_t ia = static_cast<uint32_t>(std::lround(a * 255.0f));
+                const uint32_t ir = static_cast<uint32_t>(std::lround(float(r) * a));
+                const uint32_t ig = static_cast<uint32_t>(std::lround(float(g) * a));
+                const uint32_t ib = static_cast<uint32_t>(std::lround(float(b) * a));
+                px[y * kChatW + x] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+            }
+        }
+        m_context->UpdateSubresource(m_chatTex, 0, nullptr, m_chatPixels, kChatW * 4u, 0);
+        m_chatLastSeq = chat.seq;
+        m_chatLastRepos = repositioning;
+        m_chatLastRu = ru;
+        m_chatLastOpacityPct = opPct;
+        m_chatLastFadePct = fdPct;
+    }
+
+    ID3D11ShaderResourceView* srv = targetIsSrgb ? m_chatSrvSrgb : m_chatSrvUnorm;
+    BlitSrvToRTV(srv, targetRTV, targetW, targetH);
+    return true;
+}
+
+bool VRCockpitOverlay::RenderSmHitIndicatorToRTV(ID3D11RenderTargetView* targetRTV,
+                                                 uint32_t targetW, uint32_t targetH, bool targetIsSrgb,
+                                                 const ShootManiaHudData& smHud,
+                                                 uint64_t nowMs) {
+    if (!targetRTV || targetW == 0 || targetH == 0) return false;
+
+    const float hitInA = (smHud.lastHitTakenMs != 0 && nowMs >= smHud.lastHitTakenMs && (nowMs - smHud.lastHitTakenMs) < 1150ULL)
+        ? (1.0f - float(nowMs - smHud.lastHitTakenMs) / 1150.0f) : 0.0f;
+    const float hitOutA = (smHud.lastHitInflictedMs != 0 && nowMs >= smHud.lastHitInflictedMs && (nowMs - smHud.lastHitInflictedMs) < 320ULL)
+        ? (1.0f - float(nowMs - smHud.lastHitInflictedMs) / 320.0f) : 0.0f;
+    const float elimA = (smHud.lastElimMs != 0 && nowMs >= smHud.lastElimMs && (nowMs - smHud.lastElimMs) < 580ULL)
+        ? (1.0f - float(nowMs - smHud.lastElimMs) / 580.0f) : 0.0f;
+    if (hitInA <= 0.01f && hitOutA <= 0.01f && elimA <= 0.01f) {
+        return false; // zero overhead when idle
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_device || !m_context || !m_smHitTex || m_smHitPixels.empty()) return false;
+
+    const int S = static_cast<int>(kSmHitSize);
+    const float half = float(S) * 0.5f;
+    const float invHalf = 1.0f / half;
+
+    // Head-relative incoming hit angle: 0 = top (ahead), +pi/2 = right, -pi/2 = left, pi = behind
+    float hitTheta = 0.0f;
+    const bool hasDir = smHud.lastHitHasDir;
+    if (hasDir) {
+        const float fwdDot = smHud.lastHitWorldDir[0] * smHud.camFwdW[0] +
+                             smHud.lastHitWorldDir[1] * smHud.camFwdW[1] +
+                             smHud.lastHitWorldDir[2] * smHud.camFwdW[2];
+        const float rightDot = -(smHud.lastHitWorldDir[0] * smHud.camLeftW[0] +
+                                 smHud.lastHitWorldDir[1] * smHud.camLeftW[1] +
+                                 smHud.lastHitWorldDir[2] * smHud.camLeftW[2]);
+        hitTheta = std::atan2(rightDot, fwdDot);
+    }
+    const float dmgGlow = hitInA * hitInA;
+
+    for (int y = 0; y < S; ++y) {
+        const float ny = (float(y) + 0.5f - half) * invHalf; // -1 top .. +1 bottom
+        for (int x = 0; x < S; ++x) {
+            const float nx = (float(x) + 0.5f - half) * invHalf; // -1 left .. +1 right
+            const float r = std::sqrt(nx * nx + ny * ny);
+            float outR = 0.0f, outG = 0.0f, outB = 0.0f, outA = 0.0f;
+
+            // 1. Incoming damage indicator (directional arc + chevron, or subtle 360° pulse ring)
+            if (dmgGlow > 0.01f && r > 0.52f && r < 0.94f) {
+                if (hasDir) {
+                    const float ang = std::atan2(nx, -ny); // 0 = up, +pi/2 = right
+                    float dAng = ang - hitTheta;
+                    while (dAng > 3.14159265f) dAng -= 6.2831853f;
+                    while (dAng < -3.14159265f) dAng += 6.2831853f;
+                    const float absA = std::fabs(dAng);
+                    if (absA < 0.54f) {
+                        const float arcAngMask = std::clamp((0.46f - absA) / 0.14f, 0.0f, 1.0f);
+                        const float arcBand = std::clamp(1.0f - std::fabs(r - 0.68f) / 0.055f, 0.0f, 1.0f);
+                        const float chevPeak = 0.84f - absA * 0.72f;
+                        const float chevBand = (absA < 0.16f) ? std::clamp(1.0f - std::fabs(r - chevPeak) / 0.045f, 0.0f, 1.0f) : 0.0f;
+                        const float cov = (std::max)(arcAngMask * arcBand, chevBand);
+                        const float a = cov * dmgGlow * 0.92f;
+                        outR = 1.00f * a;
+                        outG = (0.18f + 0.16f * chevBand) * a;
+                        outB = 0.06f * a;
+                        outA = a;
+                    }
+                } else {
+                    const float ringBand = std::clamp(1.0f - std::fabs(r - 0.72f) / 0.06f, 0.0f, 1.0f);
+                    const float a = ringBand * dmgGlow * 0.72f;
+                    outR = 0.98f * a;
+                    outG = 0.12f * a;
+                    outB = 0.08f * a;
+                    outA = a;
+                }
+            }
+
+            // 2. Outgoing hitmarker / Elimination diagonal cross ticks in center
+            if ((hitOutA > 0.01f || elimA > 0.01f) && r > 0.04f && r < 0.24f) {
+                const float ax = std::fabs(nx);
+                const float ay = std::fabs(ny);
+                const float diagDist = std::fabs(ax - ay) * 0.7071f;
+                const float tickHalf = (elimA > 0.01f) ? 0.020f : 0.014f;
+                const float rStart = 0.065f;
+                const float rEnd = (elimA > 0.01f) ? 0.195f : 0.145f;
+                if (diagDist < tickHalf + 0.012f && r >= rStart - 0.01f && r <= rEnd + 0.01f) {
+                    const float dCov = std::clamp((tickHalf + 0.010f - diagDist) / 0.014f, 0.0f, 1.0f);
+                    const float rCov = std::clamp((r - (rStart - 0.01f)) / 0.018f, 0.0f, 1.0f) *
+                                       std::clamp(((rEnd + 0.01f) - r) / 0.018f, 0.0f, 1.0f);
+                    const float mkA = (elimA > 0.01f ? elimA : hitOutA) * dCov * rCov * 0.95f;
+                    const float mr = 1.0f;
+                    const float mg = (elimA > 0.01f) ? 0.28f : 0.96f;
+                    const float mb = (elimA > 0.01f) ? 0.12f : 0.92f;
+                    outR = mr * mkA + outR * (1.0f - mkA);
+                    outG = mg * mkA + outG * (1.0f - mkA);
+                    outB = mb * mkA + outB * (1.0f - mkA);
+                    outA = mkA + outA * (1.0f - mkA);
+                }
+            }
+
+            const uint32_t ia = static_cast<uint32_t>(std::lround(std::clamp(outA, 0.0f, 1.0f) * 255.0f));
+            const uint32_t ir = static_cast<uint32_t>(std::lround(std::clamp(outR, 0.0f, 1.0f) * 255.0f));
+            const uint32_t ig = static_cast<uint32_t>(std::lround(std::clamp(outG, 0.0f, 1.0f) * 255.0f));
+            const uint32_t ib = static_cast<uint32_t>(std::lround(std::clamp(outB, 0.0f, 1.0f) * 255.0f));
+            m_smHitPixels[size_t(y) * size_t(S) + size_t(x)] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+    }
+
+    m_context->UpdateSubresource(m_smHitTex, 0, nullptr, m_smHitPixels.data(), kSmHitSize * 4u, 0);
+    ID3D11ShaderResourceView* srv = targetIsSrgb ? m_smHitSrvSrgb : m_smHitSrvUnorm;
+    BlitSrvToRTV(srv, targetRTV, targetW, targetH);
     return true;
 }

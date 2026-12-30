@@ -22,6 +22,7 @@ struct VRRtxSettings {
     float localSpec = 0.70f;
     float foliageGlow = 0.55f;
     float atmoGlow = 0.25f;
+    bool  waterReflections = true;
 };
 
 inline void ApplyRtxStylePreset(VRRtxSettings& s, int preset) {
@@ -36,19 +37,19 @@ inline void ApplyRtxStylePreset(VRRtxSettings& s, int preset) {
         s.foliageGlow = 0.0f;
         s.atmoGlow = 0.0f;
     } else if (preset == 1) {
-        s.clearcoat = 0.85f;
-        s.roadSheen = 0.55f;
+        s.clearcoat = 0.90f;
+        s.roadSheen = 0.65f;
         s.wetAsphalt = 0.00f;
-        s.localSpec = 0.70f;
+        s.localSpec = 0.75f;
         s.foliageGlow = 0.55f;
-        s.atmoGlow = 0.25f;
+        s.atmoGlow = 0.30f;
     } else if (preset == 2) {
         s.clearcoat = 1.15f;
         s.roadSheen = 0.95f;
         s.wetAsphalt = 0.65f;
         s.localSpec = 1.45f;
         s.foliageGlow = 0.80f;
-        s.atmoGlow = 0.70f;
+        s.atmoGlow = 0.65f;
     }
 }
 

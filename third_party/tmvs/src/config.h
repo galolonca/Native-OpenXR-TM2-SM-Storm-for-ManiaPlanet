@@ -222,6 +222,8 @@ public:
     // menu offers to reset each setting to it.
     const Settings& baseline() const { return m_baseline; }
     const std::string& basePreset() const { return m_basePreset; }
+    bool revertToBase();
+    void forgetBase();
 
     // How strong the built-in presets are ([General] Intensity). A new installation starts at Medium,
     // a settings.ini written before 2.0 keeps High (its look as it was, without the space skies).

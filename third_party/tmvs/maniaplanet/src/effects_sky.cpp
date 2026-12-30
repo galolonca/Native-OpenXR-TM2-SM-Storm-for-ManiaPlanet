@@ -341,10 +341,19 @@ SkyStage::Output SkyStage::run(ID3D11DeviceContext* ctx, Effects& fx, const Scen
     const float a0[4] = {static_cast<float>(1.0 - std::exp(-dt / 0.4)), history ? 0.0f : 1.0f, 0, 0};
 
     if (mode > 0 && d.env360Ps && d.env360.ready()) {
-        // Render the true 360° procedural sky first so PS_SkyAverage always reads the full horizon
-        // even when trees, roofs, or tunnels hide the on-screen sky pixels.
+        // Render the true 360° procedural sky (+ volumetric clouds when active) first so PS_SkyAverage
+        // and RTX/Voxel reflections always see the full sky dome + drifting clouds even in tunnels.
         if (eye == 0 || !d.env360Valid || d.env360Mode != mode) {
-            fx.run(ctx, kSkyAverage, d.env360Ps, d.env360, nullptr, 0);
+            if (clouds) {
+                ID3D11ShaderResourceView* noise = d.noiseSrv;
+                ctx->PSSetShaderResources(16, 1, &noise);
+            }
+            const float ep1[4] = { clouds ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+            fx.run(ctx, kSkyAverage, d.env360Ps, d.env360, nullptr, 0, nullptr, ep1);
+            if (clouds) {
+                ID3D11ShaderResourceView* none = nullptr;
+                ctx->PSSetShaderResources(16, 1, &none);
+            }
             d.env360Valid = true;
             d.env360Mode = mode;
         }
@@ -362,7 +371,16 @@ SkyStage::Output SkyStage::run(ID3D11DeviceContext* ctx, Effects& fx, const Scen
         out.average = d.avg[eye][d.avgIndex[eye]].srv;
         if (fx.rtxActive() && d.env360Ps && d.env360.ready()) {
             if (eye == 0 || !d.env360Valid || d.env360Mode != mode) {
-                fx.run(ctx, kSkyAverage, d.env360Ps, d.env360, &out.average, 1);
+                if (clouds) {
+                    ID3D11ShaderResourceView* noise = d.noiseSrv;
+                    ctx->PSSetShaderResources(16, 1, &noise);
+                }
+                const float ep1[4] = { clouds ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+                fx.run(ctx, kSkyAverage, d.env360Ps, d.env360, &out.average, 1, nullptr, ep1);
+                if (clouds) {
+                    ID3D11ShaderResourceView* none = nullptr;
+                    ctx->PSSetShaderResources(16, 1, &none);
+                }
                 d.env360Valid = true;
                 d.env360Mode = mode;
             }

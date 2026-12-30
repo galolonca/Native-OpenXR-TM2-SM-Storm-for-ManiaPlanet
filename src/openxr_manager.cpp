@@ -12,6 +12,7 @@
 
 #include <d3dcompiler.h>
 #include <mmsystem.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@ namespace {
 thread_local bool t_capturingUI = false;
 thread_local ID3D11DeviceContext* t_captureCtx = nullptr;
 thread_local ID3D11RenderTargetView* t_capturedGameRTV = nullptr;
+std::atomic<bool> g_peekHudKeyHeld{ false };
 
 const char* g_blitVS = R"(
 struct VSOut {
@@ -47,6 +49,40 @@ cbuffer Params : register(b0) {
     float4 vigParams; // (strength, innerRadius, outerRadius, fadeBlack)
     float4 texelInfo; // (1/srcW, 1/srcH, casStrength, unused)
 };
+cbuffer PassthroughMaskCB : register(b1) {
+    float4 ptEnabled;      // (enabled, feather, opacity, reposHighlight)
+    float4 ptTanRect;      // (tanL, tanR, tanB, tanT)
+    float4 ptCenterHalfW;  // (cx, cy, cz, halfW)
+    float4 ptRightHalfH;   // (rx, ry, rz, halfH)
+    float4 ptUpPad;        // (ux, uy, uz, 0)
+};
+float4 applyPassthroughCutout(float3 rgb, float2 uv) {
+    if (ptEnabled.x < 0.5f) return float4(rgb, 1.0f);
+    float3 rayDir = normalize(float3(lerp(ptTanRect.x, ptTanRect.y, uv.x),
+                                     lerp(ptTanRect.w, ptTanRect.z, uv.y),
+                                     -1.0f));
+    float3 n = normalize(cross(ptRightHalfH.xyz, ptUpPad.xyz));
+    float denom = dot(rayDir, n);
+    if (abs(denom) < 1e-4f) return float4(rgb, 1.0f);
+    float t = dot(ptCenterHalfW.xyz, n) / denom;
+    if (t <= 0.05f || t > 3.5f) return float4(rgb, 1.0f);
+    float3 rel = rayDir * t - ptCenterHalfW.xyz;
+    float lx = dot(rel, ptRightHalfH.xyz);
+    float ly = dot(rel, ptUpPad.xyz);
+    float dx = abs(lx) - ptCenterHalfW.w;
+    float dy = abs(ly) - ptRightHalfH.w;
+    float sd = max(dx, dy);
+    float f = max(ptEnabled.y, 0.005f);
+    float inside = 1.0f - smoothstep(-f, f, sd);
+    float hole = inside * saturate(ptEnabled.z);
+    if (ptEnabled.w > 0.5f) {
+        float rim = 1.0f - smoothstep(0.0f, 0.015f, abs(sd));
+        rgb = lerp(rgb, float3(0.15f, 0.92f, 1.0f), rim * 0.90f);
+        hole *= (1.0f - rim * 0.85f);
+    }
+    float keep = saturate(1.0f - hole);
+    return float4(rgb * keep, keep);
+}
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 sampleUV = uvRect.xy + uv * uvRect.zw;
     float4 c = srcTex.Sample(linSamp, sampleUV);
@@ -73,7 +109,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (vigParams.w > 0.001f) {
         c.rgb *= saturate(1.0f - vigParams.w);
     }
-    return float4(c.rgb, 1.0f);
+    return applyPassthroughCutout(c.rgb, uv);
 }
 )";
 
@@ -212,6 +248,34 @@ cbuffer Params : register(b0) {
     float4 texelInfo; // (1/srcW, 1/srcH, sharpStrength, unused)
     float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
 };
+cbuffer PassthroughMaskCB : register(b1) {
+    float4 ptEnabled;
+    float4 ptTanRect;
+    float4 ptCenterHalfW;
+    float4 ptRightHalfH;
+    float4 ptUpPad;
+};
+float4 applyPassthroughCutout(float3 rgb, float2 uv) {
+    if (ptEnabled.x < 0.5f) return float4(rgb, 1.0f);
+    float3 rayDir = normalize(float3(lerp(ptTanRect.x, ptTanRect.y, uv.x),
+                                     lerp(ptTanRect.w, ptTanRect.z, uv.y), -1.0f));
+    float3 n = normalize(cross(ptRightHalfH.xyz, ptUpPad.xyz));
+    float denom = dot(rayDir, n);
+    if (abs(denom) < 1e-4f) return float4(rgb, 1.0f);
+    float t = dot(ptCenterHalfW.xyz, n) / denom;
+    if (t <= 0.05f || t > 3.5f) return float4(rgb, 1.0f);
+    float3 rel = rayDir * t - ptCenterHalfW.xyz;
+    float sd = max(abs(dot(rel, ptRightHalfH.xyz)) - ptCenterHalfW.w, abs(dot(rel, ptUpPad.xyz)) - ptRightHalfH.w);
+    float f = max(ptEnabled.y, 0.005f);
+    float hole = (1.0f - smoothstep(-f, f, sd)) * saturate(ptEnabled.z);
+    if (ptEnabled.w > 0.5f) {
+        float rim = 1.0f - smoothstep(0.0f, 0.015f, abs(sd));
+        rgb = lerp(rgb, float3(0.15f, 0.92f, 1.0f), rim * 0.90f);
+        hole *= (1.0f - rim * 0.85f);
+    }
+    float keep = saturate(1.0f - hole);
+    return float4(rgb * keep, keep);
+}
 
 float RcasLuma(float3 c) {
     return c.r * 0.25f + c.g * 0.50f + c.b * 0.25f;
@@ -253,7 +317,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (vigParams.w > 0.001f) {
         outRGB *= saturate(1.0f - vigParams.w);
     }
-    return float4(outRGB, 1.0f);
+    return applyPassthroughCutout(outRGB, uv);
 }
 )";
 
@@ -265,6 +329,34 @@ cbuffer Params : register(b0) {
     float4 texelInfo; // (1/srcW, 1/srcH, sharpStrength, unused)
     float4 sizeInfo;  // (srcW, srcH, dstW, dstH)
 };
+cbuffer PassthroughMaskCB : register(b1) {
+    float4 ptEnabled;
+    float4 ptTanRect;
+    float4 ptCenterHalfW;
+    float4 ptRightHalfH;
+    float4 ptUpPad;
+};
+float4 applyPassthroughCutout(float3 rgb, float2 uv) {
+    if (ptEnabled.x < 0.5f) return float4(rgb, 1.0f);
+    float3 rayDir = normalize(float3(lerp(ptTanRect.x, ptTanRect.y, uv.x),
+                                     lerp(ptTanRect.w, ptTanRect.z, uv.y), -1.0f));
+    float3 n = normalize(cross(ptRightHalfH.xyz, ptUpPad.xyz));
+    float denom = dot(rayDir, n);
+    if (abs(denom) < 1e-4f) return float4(rgb, 1.0f);
+    float t = dot(ptCenterHalfW.xyz, n) / denom;
+    if (t <= 0.05f || t > 3.5f) return float4(rgb, 1.0f);
+    float3 rel = rayDir * t - ptCenterHalfW.xyz;
+    float sd = max(abs(dot(rel, ptRightHalfH.xyz)) - ptCenterHalfW.w, abs(dot(rel, ptUpPad.xyz)) - ptRightHalfH.w);
+    float f = max(ptEnabled.y, 0.005f);
+    float hole = (1.0f - smoothstep(-f, f, sd)) * saturate(ptEnabled.z);
+    if (ptEnabled.w > 0.5f) {
+        float rim = 1.0f - smoothstep(0.0f, 0.015f, abs(sd));
+        rgb = lerp(rgb, float3(0.15f, 0.92f, 1.0f), rim * 0.90f);
+        hole *= (1.0f - rim * 0.85f);
+    }
+    float keep = saturate(1.0f - hole);
+    return float4(rgb * keep, keep);
+}
 
 float NisLuma(float3 c) {
     return dot(c, float3(0.27f, 0.67f, 0.06f));
@@ -351,7 +443,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (vigParams.w > 0.001f) {
         outRGB *= saturate(1.0f - vigParams.w);
     }
-    return float4(outRGB, 1.0f);
+    return applyPassthroughCutout(outRGB, uv);
 }
 )";
 
@@ -393,23 +485,24 @@ const char* g_mirrorPS = R"(
 Texture2D srcTex : register(t0);
 SamplerState linSamp : register(s0);
 cbuffer MirrorParams : register(b0) {
-    float4 uvTransform; // (uShift, vShift, invZoom, aspectRatio)
+    float4 uvTransform; // (uShift, vShift, invZoom, targetAspect)
     float4 rotAndMode;  // (cosRoll, sinRoll, clearBlack, unused)
+    float4 cropScale;   // (baseScale, vScale, fovAspect, unused)
 };
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (rotAndMode.z > 0.5f) {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
-    float aspect = max(uvTransform.w, 0.1f);
+    float targetAspect = max(uvTransform.w, 0.1f);
+    float fovAspect = max(cropScale.z, 0.1f);
     float2 p = uv - float2(0.5f, 0.5f);
-    p.x *= aspect;
-    p *= uvTransform.z;
+    p.x *= targetAspect;
     float2 pr = float2(
         p.x * rotAndMode.x - p.y * rotAndMode.y,
         p.x * rotAndMode.y + p.y * rotAndMode.x
     );
-    pr.x /= aspect;
-    float2 sampleUV = clamp(pr + float2(0.5f, 0.5f) + uvTransform.xy,
+    pr.x /= fovAspect;
+    float2 sampleUV = clamp(pr * cropScale.x + float2(0.5f, 0.5f) + uvTransform.xy,
                             float2(0.0f, 0.0f), float2(1.0f, 1.0f));
     float4 c = srcTex.Sample(linSamp, sampleUV);
     return float4(c.rgb, 1.0f);
@@ -420,10 +513,11 @@ const char* g_uiBlitPS = R"(
 Texture2D uiTex : register(t0);
 SamplerState linSamp : register(s0);
 cbuffer UIBlitParams : register(b0) {
-    float4 uvRect;     // (uMin, vMin, uSize, vSize)
-    float4 cursorInfo; // (cursorU, cursorV, visible, isOpaqueMode)
-    float4 texInfo;    // (texW, texH, hasUiTex, isLaserPointer)
-    float4 panelStyle; // (slateBacking, deskGrabBar, isDragging, fadeBlack)
+    float4 uvRect;        // (uMin, vMin, uSize, vSize)
+    float4 cursorInfo;    // (cursorU, cursorV, visible, isOpaqueMode)
+    float4 texInfo;       // (texW, texH, hasUiTex, isLaserPointer)
+    float4 panelStyle;    // (slateBacking, deskGrabBar, isDragging, fadeBlack)
+    float4 opacityParams; // (uiOpacity, 0, 0, 0)
 };
 
 float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2) {
@@ -466,6 +560,12 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         }
     } else if (cursorInfo.w > 0.5f) {
         outA = 1.0f;
+    }
+
+    if (cursorInfo.w < 0.5f) {
+        float ua = saturate(opacityParams.x);
+        outRGB *= ua;
+        outA *= ua;
     }
 
     if (panelStyle.x > 0.5f && cursorInfo.w < 0.5f) {
@@ -616,6 +716,15 @@ struct BlitParams {
 };
 static_assert(sizeof(BlitParams) == 64, "BlitParams must be 16-byte aligned");
 
+struct PassthroughMaskParams {
+    float enabled, feather, opacity, reposHighlight;
+    float tanL, tanR, tanB, tanT;
+    float cx, cy, cz, halfW;
+    float rx, ry, rz, halfH;
+    float ux, uy, uz, pad;
+};
+static_assert(sizeof(PassthroughMaskParams) == 80, "PassthroughMaskParams must be 16-byte aligned");
+
 struct MirrorParams {
     float uShift;
     float vShift;
@@ -625,8 +734,12 @@ struct MirrorParams {
     float sinRoll;
     float clearBlack;
     float pad0;
+    float uScale;
+    float vScale;
+    float fovAspect;
+    float pad1;
 };
-static_assert(sizeof(MirrorParams) == 32, "MirrorParams must be 16-byte aligned");
+static_assert(sizeof(MirrorParams) == 48, "MirrorParams must be 16-byte aligned");
 
 struct UIBlitParams {
     float uMin;
@@ -645,8 +758,12 @@ struct UIBlitParams {
     float deskGrabBar;
     float isDragging;
     float fadeBlack;
+    float uiOpacity;
+    float pad0;
+    float pad1;
+    float pad2;
 };
-static_assert(sizeof(UIBlitParams) == 64, "UIBlitParams must be 16-byte aligned");
+static_assert(sizeof(UIBlitParams) == 80, "UIBlitParams must be 16-byte aligned");
 
 class D3D11StateBackup {
 public:
@@ -1274,7 +1391,7 @@ void OpenXRManager::NotifyNonVrDriveInput() {
 }
 
 void OpenXRManager::StartRepositionMode(int mode) {
-    if (mode < 1 || mode > REPOS_MODE_SM_HUD_END) {
+    if (mode < 1 || mode > REPOS_MODE_PASSTHROUGH) {
         m_repositionMode.store(0, std::memory_order_release);
         m_reposDragging = false;
         if (m_reposDirty) {
@@ -1291,12 +1408,18 @@ void OpenXRManager::StartRepositionMode(int mode) {
     }
     const bool isWheel  = (mode == REPOS_MODE_WHEEL);
     const bool isMirror = (mode == REPOS_MODE_MIRROR);
+    const bool isChat   = (mode == REPOS_MODE_CHAT);
+    const bool isPt     = (mode == REPOS_MODE_PASSTHROUGH);
     const bool isSmHud  = (mode >= REPOS_MODE_SM_HUD_BASE && mode <= REPOS_MODE_SM_HUD_END);
     const int panelIdx  = std::clamp(mode - 1, 0, HUD_PANEL_COUNT - 1);
     const int smIdx     = std::clamp(mode - REPOS_MODE_SM_HUD_BASE, 0, SM_HUD_PANEL_COUNT - 1);
     if (isSmHud) {
         bool dummyView = false;
         m_reposLivePose = ComputeSmHudPanelPose(cfg, smIdx, true, dummyView);
+    } else if (isChat) {
+        m_reposLivePose = ComputeChatPose(cfg);
+    } else if (isPt) {
+        m_reposLivePose = ComputePassthroughPose(cfg);
     } else {
         m_reposLivePose = isWheel ? ComputeAirWheelPose(cfg)
                                   : (isMirror ? ComputeMirrorPose(cfg) : ComputeHudPanelPose(cfg, panelIdx));
@@ -1319,7 +1442,9 @@ void OpenXRManager::StartRepositionMode(int mode) {
     };
     LOG("Entered VR Grab-to-Place mode: %s (profile=[%s])",
         isSmHud ? kSmPanelLogNames[smIdx]
-                : (isWheel ? "Air Steering Wheel" : (isMirror ? "Rearview Mirror [EXP]" : kPanelLogNames[panelIdx])),
+                : (isChat ? "VR Chat HUD"
+                          : (isPt ? "MR Passthrough Window [EXP]"
+                                  : (isWheel ? "Air Steering Wheel" : (isMirror ? "Rearview Mirror [EXP]" : kPanelLogNames[panelIdx])))),
         cfg.activeProfileKey.c_str());
 }
 
@@ -1438,6 +1563,9 @@ bool OpenXRManager::CreateInstance() {
     m_extCompositionLayerDepth = false;
     m_depthRuntimeOk = true;
     m_loggedFirstDepthSubmit = false;
+    m_extCompositionLayerCylinder = false;
+    m_cylinderRuntimeOk = true;
+    m_loggedFirstCylinder = false;
 
     std::vector<const char*> enabledExts;
     enabledExts.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
@@ -1475,6 +1603,14 @@ bool OpenXRManager::CreateInstance() {
                     enabledExts.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
                     m_extCompositionLayerDepth = true;
                 }
+                if (hasExt(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
+                    enabledExts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+                    m_extCompositionLayerCylinder = true;
+                }
+                if (hasExt(XR_FB_PASSTHROUGH_EXTENSION_NAME)) {
+                    enabledExts.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+                    m_extFbPassthrough = true;
+                }
             }
         }
     }
@@ -1491,7 +1627,7 @@ bool OpenXRManager::CreateInstance() {
     XrResult res = m_xrCreateInstance(&createInfo, &m_instance);
     if (XR_FAILED(res)) {
         // Fallback: retry with strictly core KHR_D3D11_enable if optional extensions failed
-        m_extBdController = m_extHpReverb = m_extFbTouchPro = m_extMetaTouchPlus = m_extCompositionLayerDepth = false;
+        m_extBdController = m_extHpReverb = m_extFbTouchPro = m_extMetaTouchPlus = m_extCompositionLayerDepth = m_extCompositionLayerCylinder = false;
         const char* coreExt = XR_KHR_D3D11_ENABLE_EXTENSION_NAME;
         createInfo.enabledExtensionCount = 1;
         createInfo.enabledExtensionNames = &coreExt;
@@ -1542,12 +1678,25 @@ bool OpenXRManager::CreateInstance() {
     GET_XR_PROC_OPT(xrApplyHapticFeedback);
     GET_XR_PROC_OPT(xrGetCurrentInteractionProfile);
     GET_XR_PROC_OPT(xrPathToString);
+    GET_XR_PROC_OPT(xrEnumerateEnvironmentBlendModes);
+    if (m_extFbPassthrough) {
+        GET_XR_PROC_OPT(xrCreatePassthroughFB);
+        GET_XR_PROC_OPT(xrDestroyPassthroughFB);
+        GET_XR_PROC_OPT(xrPassthroughStartFB);
+        GET_XR_PROC_OPT(xrPassthroughPauseFB);
+        GET_XR_PROC_OPT(xrCreatePassthroughLayerFB);
+        GET_XR_PROC_OPT(xrDestroyPassthroughLayerFB);
+        GET_XR_PROC_OPT(xrPassthroughLayerPauseFB);
+        GET_XR_PROC_OPT(xrPassthroughLayerResumeFB);
+    }
 
     if (m_getSystemFailCount == 0) {
-        LOG("OpenXR instance created successfully (%p, exts: BD=%d HP=%d FB=%d Meta=%d Depth=%d)",
+        LOG("OpenXR instance created successfully (%p, exts: BD=%d HP=%d FB=%d Meta=%d Depth=%d Cyl=%d PT=%d)",
             m_instance, m_extBdController ? 1 : 0, m_extHpReverb ? 1 : 0,
             m_extFbTouchPro ? 1 : 0, m_extMetaTouchPlus ? 1 : 0,
-            m_extCompositionLayerDepth ? 1 : 0);
+            m_extCompositionLayerDepth ? 1 : 0,
+            m_extCompositionLayerCylinder ? 1 : 0,
+            m_extFbPassthrough ? 1 : 0);
     }
     return true;
 }
@@ -1567,9 +1716,34 @@ bool OpenXRManager::CreateSession(ID3D11Device* device) {
     m_getSystemFailCount = 0;
 
     XrSystemProperties sysProps{ XR_TYPE_SYSTEM_PROPERTIES };
+    XrSystemPassthroughPropertiesFB ptProps{ XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB };
+    if (m_extFbPassthrough) {
+        sysProps.next = &ptProps;
+    }
     if (XR_SUCCEEDED(m_xrGetSystemProperties(m_instance, m_systemId, &sysProps))) {
         strcpy_s(m_systemName, sysProps.systemName);
-        LOG("OpenXR System: %s (systemId=%llu)", sysProps.systemName, static_cast<unsigned long long>(m_systemId));
+        m_supportsFbPassthrough = m_extFbPassthrough && (ptProps.supportsPassthrough == XR_TRUE);
+        LOG("OpenXR System: %s (systemId=%llu, fbPassthrough=%d)",
+            sysProps.systemName, static_cast<unsigned long long>(m_systemId),
+            m_supportsFbPassthrough ? 1 : 0);
+    }
+    m_supportsAlphaBlend = false;
+    if (m_xrEnumerateEnvironmentBlendModes) {
+        uint32_t bmCnt = 0;
+        if (XR_SUCCEEDED(m_xrEnumerateEnvironmentBlendModes(m_instance, m_systemId,
+                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &bmCnt, nullptr)) && bmCnt > 0) {
+            std::vector<XrEnvironmentBlendMode> bms(bmCnt);
+            if (XR_SUCCEEDED(m_xrEnumerateEnvironmentBlendModes(m_instance, m_systemId,
+                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, bmCnt, &bmCnt, bms.data()))) {
+                for (auto bm : bms) {
+                    if (bm == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) {
+                        m_supportsAlphaBlend = true;
+                        break;
+                    }
+                }
+            }
+        }
+        LOG("OpenXR Environment Blend Modes: alphaBlend=%d", m_supportsAlphaBlend ? 1 : 0);
     }
 
     uint32_t viewCount = 0;
@@ -1986,7 +2160,9 @@ void OpenXRManager::DestroyActions() {
     m_ctrlSyncedThisFrame = false;
     m_lastTrigL = 0.0f;
     m_lastTrigR = 0.0f;
-    m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+    m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+    m_peekHudHeld = false;
+    m_prevPhotoBtnA = false;
     m_menuComboDownMs = 0;
     m_menuComboLatched = false;
     m_prevRawBtnA = false;
@@ -2254,6 +2430,16 @@ bool OpenXRManager::InitBlitResources() {
     cbMirDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbMirDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(m_d3d11Device->CreateBuffer(&cbMirDesc, nullptr, &m_cbMirrorParams))) {
+        ReleaseBlitResources();
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbPtDesc{};
+    cbPtDesc.ByteWidth = sizeof(PassthroughMaskParams);
+    cbPtDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbPtDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbPtDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_d3d11Device->CreateBuffer(&cbPtDesc, nullptr, &m_cbPassthroughParams))) {
         ReleaseBlitResources();
         return false;
     }
@@ -2623,6 +2809,7 @@ void OpenXRManager::ReleaseBlitResources() {
     ReleaseMirrorTexture();
     ReleaseOverlayTextures();
     ReleaseUIBlendCache();
+    if (m_cbPassthroughParams) { m_cbPassthroughParams->Release(); m_cbPassthroughParams = nullptr; }
     if (m_cbMirrorParams) { m_cbMirrorParams->Release(); m_cbMirrorParams = nullptr; }
     if (m_cbUiParams) { m_cbUiParams->Release(); m_cbUiParams = nullptr; }
     if (m_cbParams) { m_cbParams->Release(); m_cbParams = nullptr; }
@@ -3078,6 +3265,8 @@ void OpenXRManager::DestroyAllSwapchains() {
     DestroySwapchain(m_overlaySwapchain);
     DestroySwapchain(m_perfSwapchain);
     DestroySwapchain(m_rearMirrorSwapchain);
+    DestroySwapchain(m_chatSwapchain);
+    DestroySwapchain(m_smHitSwapchain);
     for (int i = 0; i < HUD_PANEL_COUNT; ++i) {
         DestroySwapchain(m_hudSwapchains[i]);
     }
@@ -3394,7 +3583,11 @@ bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResource
                                        float uMin, float vMin, float uSize, float vSize,
                                        float vigStrength, float vigInner, float vigOuter,
                                        float casStrength, uint32_t srcW, uint32_t srcH,
-                                       float fadeBlack, int upscalerMode) {
+                                       float fadeBlack, int upscalerMode,
+                                       bool allowPassthroughMask, int eyeIdx,
+                                       const XrView* eyeView, const VRConfig* ptCfg,
+                                       bool ptHighlightBorder) {
+    (void)eyeIdx;
     if (!srcSRV) return false;
 
     const uint32_t effSrcW = (srcW > 0u) ? srcW : sc.width;
@@ -3536,6 +3729,42 @@ bool OpenXRManager::BlitSRVToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResource
         m_d3d11Context->PSSetShaderResources(0, 1, &passSrcSRV);
         m_d3d11Context->PSSetSamplers(0, 1, &m_sampler);
         m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+        if (m_cbPassthroughParams) {
+            D3D11_MAPPED_SUBRESOURCE ptMap{};
+            if (SUCCEEDED(m_d3d11Context->Map(m_cbPassthroughParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &ptMap))) {
+                auto* pt = static_cast<PassthroughMaskParams*>(ptMap.pData);
+                memset(pt, 0, sizeof(*pt));
+                if (allowPassthroughMask && eyeView && ptCfg) {
+                    const XrPosef ptPose = (m_repositionMode.load(std::memory_order_relaxed) == REPOS_MODE_PASSTHROUGH)
+                        ? m_reposLivePose : ComputePassthroughPose(*ptCfg);
+                    const XrQuaternionf invEyeQ = ConjQuatXR(NormalizeQuatXR(eyeView->pose.orientation));
+                    const XrVector3f dPos{
+                        ptPose.position.x - eyeView->pose.position.x,
+                        ptPose.position.y - eyeView->pose.position.y,
+                        ptPose.position.z - eyeView->pose.position.z
+                    };
+                    const XrVector3f centerE = RotateVecXR(invEyeQ, dPos);
+                    const XrQuaternionf relQ = NormalizeQuatXR(MulQuatXR(invEyeQ, NormalizeQuatXR(ptPose.orientation)));
+                    const XrVector3f rightE = RotateVecXR(relQ, { 1.0f, 0.0f, 0.0f });
+                    const XrVector3f upE    = RotateVecXR(relQ, { 0.0f, 1.0f, 0.0f });
+                    pt->enabled        = 1.0f;
+                    pt->feather        = std::clamp(ptCfg->mrPassthroughFeather, 0.005f, 0.20f);
+                    pt->opacity        = std::clamp(ptCfg->mrPassthroughOpacity, 0.0f, 1.0f);
+                    pt->reposHighlight = ptHighlightBorder ? 1.0f : 0.0f;
+                    pt->tanL = std::tan(eyeView->fov.angleLeft);
+                    pt->tanR = std::tan(eyeView->fov.angleRight);
+                    pt->tanB = std::tan(eyeView->fov.angleDown);
+                    pt->tanT = std::tan(eyeView->fov.angleUp);
+                    pt->cx = centerE.x; pt->cy = centerE.y; pt->cz = centerE.z;
+                    pt->halfW = 0.5f * std::clamp(ptCfg->mrPassthroughPose.width, 0.16f, 1.50f);
+                    pt->rx = rightE.x; pt->ry = rightE.y; pt->rz = rightE.z;
+                    pt->halfH = 0.5f * std::clamp(ptCfg->mrPassthroughHeight, 0.12f, 0.85f);
+                    pt->ux = upE.x; pt->uy = upE.y; pt->uz = upE.z;
+                }
+                m_d3d11Context->Unmap(m_cbPassthroughParams, 0);
+            }
+            m_d3d11Context->PSSetConstantBuffers(1, 1, &m_cbPassthroughParams);
+        }
 
         m_d3d11Context->Draw(3, 0);
     }
@@ -3686,7 +3915,7 @@ bool OpenXRManager::EnsureMirrorTexture(const D3D11_TEXTURE2D_DESC& bbDesc, DXGI
     return true;
 }
 
-void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDesktopMirrorMode mode, float zoom) {
+void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDesktopMirrorMode mode, float zoom, bool crop16x9) {
     if (mode == VR_MIRROR_RAW) return;
     if (!gameBackBuffer || !m_d3d11Device || !m_d3d11Context || !m_vs || !m_psMirror || !m_cbMirrorParams) {
         return;
@@ -3719,16 +3948,39 @@ void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDeskt
         }
     }
 
-    const float effZoom = std::clamp(zoom, 1.00f, 1.40f);
+    const bool isCinemaMirror = (mode == VR_MIRROR_CINEMA);
+    const float effZoom = isCinemaMirror
+        ? std::clamp((std::max)(zoom, 1.15f), 1.00f, 1.40f)
+        : std::clamp(zoom, 1.00f, 1.40f);
     const float invZoom = 1.0f / effZoom;
-    const float aspect = static_cast<float>(bbDesc.Width) / static_cast<float>(bbDesc.Height);
+    const float bbAspect = static_cast<float>(bbDesc.Width) / static_cast<float>(bbDesc.Height);
+    const float targetAspect = crop16x9 ? (16.0f / 9.0f) : bbAspect;
+
+    const float rawTanH = std::fabs(std::tan(m_mirrorEyeFov.angleRight) - std::tan(m_mirrorEyeFov.angleLeft));
+    const float rawTanV = std::fabs(std::tan(m_mirrorEyeFov.angleUp) - std::tan(m_mirrorEyeFov.angleDown));
+    const float tanH = (rawTanH > 0.2f) ? rawTanH : 1.8f;
+    const float tanV = (rawTanV > 0.2f) ? rawTanV : 1.8f;
+    const float fovAspect = crop16x9 ? std::clamp(tanH / tanV, 0.50f, 2.20f) : targetAspect;
+
+    float uScale = invZoom;
+    float vScale = invZoom;
+    if (crop16x9) {
+        if (targetAspect >= fovAspect) {
+            uScale = invZoom;
+            vScale = invZoom * (fovAspect / targetAspect);
+        } else {
+            uScale = invZoom * (targetAspect / fovAspect);
+            vScale = invZoom;
+        }
+    }
+
     float uShift = 0.0f;
     float vShift = 0.0f;
     float cosRoll = 1.0f;
     float sinRoll = 0.0f;
     const bool clearBlack = (mode == VR_MIRROR_OFF);
 
-    if (mode == VR_MIRROR_STABILIZED) {
+    if (mode == VR_MIRROR_STABILIZED || isCinemaMirror) {
         const ULONGLONG now = GetTickCount64();
         float dt = 0.011f;
         if (m_mirrorLastTickMs != 0 && now >= m_mirrorLastTickMs) {
@@ -3741,7 +3993,8 @@ void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDeskt
             m_mirrorSmoothQuat = targetQ;
             m_mirrorSmoothValid = true;
         } else {
-            const float alpha = 1.0f - std::exp(-dt * 7.5f);
+            const float rate = isCinemaMirror ? 2.8f : 7.5f;
+            const float alpha = 1.0f - std::exp(-dt * rate);
             float dot = m_mirrorSmoothQuat.x * targetQ.x + m_mirrorSmoothQuat.y * targetQ.y +
                         m_mirrorSmoothQuat.z * targetQ.z + m_mirrorSmoothQuat.w * targetQ.w;
             XrQuaternionf adjT = targetQ;
@@ -3761,14 +4014,14 @@ void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDeskt
         const XrVector3f u = RotateVecXR(qDiff, { 0.0f, 1.0f, 0.0f });
         const float dYaw = std::atan2(-f.x, -f.z);
         const float dPitch = std::asin(std::clamp(f.y, -0.95f, 0.95f));
-        const float maxRoll = (std::max)(0.0f, (1.0f - invZoom) * 0.35f);
+        const float rollScale = isCinemaMirror ? 0.55f : 0.35f;
+        const float maxRoll = (std::max)(0.0f, (1.0f - invZoom) * rollScale);
         const float dRoll = std::clamp(std::atan2(u.x, u.y), -maxRoll, maxRoll);
 
-        const float tanH = (std::max)(0.5f, std::fabs(std::tan(m_mirrorEyeFov.angleRight) - std::tan(m_mirrorEyeFov.angleLeft)));
-        const float tanV = (std::max)(0.5f, std::fabs(std::tan(m_mirrorEyeFov.angleUp) - std::tan(m_mirrorEyeFov.angleDown)));
-        const float maxMargin = (std::max)(0.0f, 0.5f * (1.0f - invZoom) - 0.006f);
-        uShift = std::clamp(dYaw / tanH, -maxMargin, maxMargin);
-        vShift = std::clamp(dPitch / tanV, -maxMargin, maxMargin);
+        const float maxMarginU = (std::max)(0.0f, 0.5f * (1.0f - uScale) - 0.006f);
+        const float maxMarginV = (std::max)(0.0f, 0.5f * (1.0f - vScale) - 0.006f);
+        uShift = std::clamp(dYaw / (std::max)(0.5f, tanH), -maxMarginU, maxMarginU);
+        vShift = std::clamp(dPitch / (std::max)(0.5f, tanV), -maxMarginV, maxMarginV);
         cosRoll = std::cos(-dRoll);
         sinRoll = std::sin(-dRoll);
     }
@@ -3782,11 +4035,15 @@ void OpenXRManager::RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDeskt
             p->uShift = uShift;
             p->vShift = vShift;
             p->invZoom = invZoom;
-            p->aspectRatio = aspect;
+            p->aspectRatio = targetAspect;
             p->cosRoll = cosRoll;
             p->sinRoll = sinRoll;
             p->clearBlack = clearBlack ? 1.0f : 0.0f;
             p->pad0 = 0.0f;
+            p->uScale = vScale;
+            p->vScale = vScale;
+            p->fovAspect = fovAspect;
+            p->pad1 = 0.0f;
             m_d3d11Context->Unmap(m_cbMirrorParams, 0);
         }
 
@@ -3828,7 +4085,7 @@ bool OpenXRManager::BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResou
                                           bool isOpaqueMode, bool isLaser,
                                           float uMin, float vMin, float uSize, float vSize,
                                           bool slateBacking, bool deskGrabBar, bool isDragging,
-                                          float fadeBlack) {
+                                          float fadeBlack, float uiOpacity) {
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     if (XR_FAILED(m_xrAcquireSwapchainImage(sc.handle, &acquireInfo, &imageIndex))) {
@@ -3865,6 +4122,10 @@ bool OpenXRManager::BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResou
             p->deskGrabBar = deskGrabBar ? 1.0f : 0.0f;
             p->isDragging = isDragging ? 1.0f : 0.0f;
             p->fadeBlack = std::clamp(fadeBlack, 0.0f, 1.0f);
+            p->uiOpacity = std::clamp(uiOpacity, 0.05f, 1.0f);
+            p->pad0 = 0.0f;
+            p->pad1 = 0.0f;
+            p->pad2 = 0.0f;
             m_d3d11Context->Unmap(m_cbUiParams, 0);
         }
 
@@ -4254,6 +4515,9 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_depthSwapchainFormat = DXGI_FORMAT_UNKNOWN;
     m_depthRuntimeOk = true;
     m_loggedFirstDepthSubmit = false;
+    m_extCompositionLayerCylinder = false;
+    m_cylinderRuntimeOk = true;
+    m_loggedFirstCylinder = false;
 
     if (unloadRuntime) {
         if (m_runtimeModule) {
@@ -4328,8 +4592,11 @@ void OpenXRManager::ResetOpenXRResources(bool unloadRuntime) {
     m_prevRawBtnMenu = false;
     m_btnMenuConsumedByMenu = false;
     m_tapBtnMenuPulseUntilMs = 0;
+    DestroyPassthroughResources();
     m_settingsTriggerLatch[0] = m_settingsTriggerLatch[1] = false;
-    m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+    m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+    m_peekHudHeld = false;
+    m_prevPhotoBtnA = false;
     m_lastVrDriveMs.store(0, std::memory_order_relaxed);
     m_lastNonVrDriveMs.store(0, std::memory_order_relaxed);
     m_lastJoyPollMs = 0;
@@ -6217,6 +6484,252 @@ XrPosef OpenXRManager::ComputeMirrorPose(const VRConfig& cfg) const {
     return ComputeLocalAnchoredPanelPose(cfg.mirrorPose, hasRec, rPos, rYaw);
 }
 
+XrPosef OpenXRManager::ComputeChatPose(const VRConfig& cfg) const {
+    XrVector3f rPos{};
+    float rYaw = 0.0f;
+    bool hasRec = false;
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        hasRec = m_hasRecentered;
+        rPos = m_recenterPos;
+        rYaw = m_recenterYaw;
+    }
+    return ComputeLocalAnchoredPanelPose(cfg.chatPose, hasRec, rPos, rYaw);
+}
+
+XrPosef OpenXRManager::ComputePassthroughPose(const VRConfig& cfg) const {
+    XrVector3f rPos{};
+    float rYaw = 0.0f;
+    bool hasRec = false;
+    {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        hasRec = m_hasRecentered;
+        rPos = m_recenterPos;
+        rYaw = m_recenterYaw;
+    }
+    return ComputeLocalAnchoredPanelPose(cfg.mrPassthroughPose, hasRec, rPos, rYaw);
+}
+
+void OpenXRManager::GetPassthroughCapabilities(bool& outFb, bool& outAlphaBlend, bool& outRuntimeOk) const {
+    outFb = m_supportsFbPassthrough;
+    outAlphaBlend = m_supportsAlphaBlend;
+    outRuntimeOk = m_passthroughRuntimeOk;
+}
+
+bool OpenXRManager::EnsurePassthroughState(bool wantActive) {
+    if (!wantActive) {
+        if (m_fbPassthroughActive && m_fbPassthroughLayer != XR_NULL_HANDLE && m_xrPassthroughLayerPauseFB) {
+            m_xrPassthroughLayerPauseFB(m_fbPassthroughLayer);
+        }
+        if (m_fbPassthroughActive && m_fbPassthrough != XR_NULL_HANDLE && m_xrPassthroughPauseFB) {
+            m_xrPassthroughPauseFB(m_fbPassthrough);
+        }
+        m_fbPassthroughActive = false;
+        return false;
+    }
+    if (!m_supportsFbPassthrough || !m_passthroughRuntimeOk || m_session == XR_NULL_HANDLE ||
+        !m_xrCreatePassthroughFB || !m_xrCreatePassthroughLayerFB ||
+        !m_xrPassthroughStartFB || !m_xrPassthroughLayerResumeFB) {
+        return false;
+    }
+    if (m_fbPassthrough == XR_NULL_HANDLE) {
+        XrPassthroughCreateInfoFB ptci{ XR_TYPE_PASSTHROUGH_CREATE_INFO_FB };
+        ptci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+        XrResult r = m_xrCreatePassthroughFB(m_session, &ptci, &m_fbPassthrough);
+        if (XR_FAILED(r)) {
+            LOG("WARNING: xrCreatePassthroughFB failed (res=%d); disabling FB passthrough", r);
+            m_passthroughRuntimeOk = false;
+            return false;
+        }
+    }
+    if (m_fbPassthroughLayer == XR_NULL_HANDLE) {
+        XrPassthroughLayerCreateInfoFB lci{ XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB };
+        lci.passthrough = m_fbPassthrough;
+        lci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+        lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+        XrResult r = m_xrCreatePassthroughLayerFB(m_session, &lci, &m_fbPassthroughLayer);
+        if (XR_FAILED(r)) {
+            LOG("WARNING: xrCreatePassthroughLayerFB failed (res=%d); disabling FB passthrough", r);
+            m_passthroughRuntimeOk = false;
+            return false;
+        }
+    }
+    if (!m_fbPassthroughActive) {
+        if (XR_FAILED(m_xrPassthroughStartFB(m_fbPassthrough)) ||
+            XR_FAILED(m_xrPassthroughLayerResumeFB(m_fbPassthroughLayer))) {
+            m_passthroughRuntimeOk = false;
+            return false;
+        }
+        m_fbPassthroughActive = true;
+        LOG("MR Passthrough active (XR_FB_passthrough)");
+    }
+    return true;
+}
+
+void OpenXRManager::DestroyPassthroughResources() {
+    if (m_fbPassthroughLayer != XR_NULL_HANDLE && m_xrDestroyPassthroughLayerFB) {
+        m_xrDestroyPassthroughLayerFB(m_fbPassthroughLayer);
+    }
+    m_fbPassthroughLayer = XR_NULL_HANDLE;
+    if (m_fbPassthrough != XR_NULL_HANDLE && m_xrDestroyPassthroughFB) {
+        m_xrDestroyPassthroughFB(m_fbPassthrough);
+    }
+    m_fbPassthrough = XR_NULL_HANDLE;
+    m_fbPassthroughActive = false;
+}
+
+void OpenXRManager::RequestCleanPhotoCapture() {
+    m_photoCapturePending.store(true, std::memory_order_release);
+}
+
+bool OpenXRManager::GetLastPhotoToast(wchar_t* outBuf, size_t cap) const {
+    if (!outBuf || cap == 0) return false;
+    std::lock_guard<std::mutex> lock(m_photoToastMutex);
+    if (m_lastPhotoToast[0] == L'\0') return false;
+    if (m_lastPhotoToastMs == 0 || (GetTickCount64() - m_lastPhotoToastMs) > 6000ULL) return false;
+    wcsncpy_s(outBuf, cap, m_lastPhotoToast, _TRUNCATE);
+    return true;
+}
+
+void OpenXRManager::SendReplayPauseToggle() {
+    INPUT inputs[2] = {};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_SPACE;
+    inputs[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_SPACE, MAPVK_VK_TO_VSC));
+    inputs[1] = inputs[0];
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+bool OpenXRManager::CaptureCleanPhotoPng(ID3D11ShaderResourceView* srcSrv, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+    (void)fmt;
+    if (!srcSrv || !m_d3d11Device || !m_d3d11Context || !m_vs || !m_ps || !m_cbParams || w == 0 || h == 0) {
+        return false;
+    }
+    wchar_t picsDir[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_MYPICTURES, nullptr, 0, picsDir))) {
+        return false;
+    }
+    wchar_t outDir[MAX_PATH] = {};
+    swprintf_s(outDir, L"%s\\Trackmania2_VR_Photos", picsDir);
+    CreateDirectoryW(outDir, nullptr);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t fileName[64] = {};
+    swprintf_s(fileName, L"TM2VR_%04u%02u%02u_%02u%02u%02u.png",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    wchar_t fullPathW[MAX_PATH] = {};
+    swprintf_s(fullPathW, L"%s\\%s", outDir, fileName);
+    char fullPathA[MAX_PATH * 2] = {};
+    WideCharToMultiByte(CP_ACP, 0, fullPathW, -1, fullPathA, sizeof(fullPathA), nullptr, nullptr);
+
+    D3D11_TEXTURE2D_DESC rtDesc{};
+    rtDesc.Width = w;
+    rtDesc.Height = h;
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ID3D11Texture2D* rtTex = nullptr;
+    ID3D11RenderTargetView* rtView = nullptr;
+    ID3D11Texture2D* stgTex = nullptr;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&rtDesc, nullptr, &rtTex)) ||
+        FAILED(m_d3d11Device->CreateRenderTargetView(rtTex, nullptr, &rtView))) {
+        if (rtView) rtView->Release();
+        if (rtTex) rtTex->Release();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stgDesc = rtDesc;
+    stgDesc.Usage = D3D11_USAGE_STAGING;
+    stgDesc.BindFlags = 0;
+    stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&stgDesc, nullptr, &stgTex))) {
+        rtView->Release();
+        rtTex->Release();
+        return false;
+    }
+
+    {
+        D3D11StateBackup guard(m_d3d11Context);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_d3d11Context->Map(m_cbParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            auto* p = static_cast<BlitParams*>(mapped.pData);
+            p->uMin = 0.0f; p->vMin = 0.0f; p->uSize = 1.0f; p->vSize = 1.0f;
+            p->vigStrength = 0.0f; p->vigInner = 1.0f; p->vigOuter = 2.0f; p->fadeBlack = 0.0f;
+            p->invSrcW = 1.0f / static_cast<float>(w); p->invSrcH = 1.0f / static_cast<float>(h);
+            p->casStrength = 0.0f; p->pad1 = 0.0f;
+            p->srcW = static_cast<float>(w); p->srcH = static_cast<float>(h);
+            p->dstW = static_cast<float>(w); p->dstH = static_cast<float>(h);
+            m_d3d11Context->Unmap(m_cbParams, 0);
+        }
+        if (m_cbPassthroughParams) {
+            D3D11_MAPPED_SUBRESOURCE ptMap{};
+            if (SUCCEEDED(m_d3d11Context->Map(m_cbPassthroughParams, 0, D3D11_MAP_WRITE_DISCARD, 0, &ptMap))) {
+                memset(ptMap.pData, 0, sizeof(PassthroughMaskParams));
+                m_d3d11Context->Unmap(m_cbPassthroughParams, 0);
+            }
+            m_d3d11Context->PSSetConstantBuffers(1, 1, &m_cbPassthroughParams);
+        }
+        m_d3d11Context->OMSetRenderTargets(1, &rtView, nullptr);
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>(w);
+        vp.Height = static_cast<float>(h);
+        vp.MaxDepth = 1.0f;
+        m_d3d11Context->RSSetViewports(1, &vp);
+        m_d3d11Context->RSSetState(m_rsState);
+        const float bf[4] = { 0, 0, 0, 0 };
+        D3D11Hook::CallOriginalOMSetBlendState(m_d3d11Context, m_blendState, bf, 0xFFFFFFFFu);
+        m_d3d11Context->OMSetDepthStencilState(m_dsState, 0);
+        m_d3d11Context->IASetInputLayout(nullptr);
+        m_d3d11Context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_d3d11Context->VSSetShader(m_vs, nullptr, 0);
+        m_d3d11Context->PSSetShader(m_ps, nullptr, 0);
+        m_d3d11Context->GSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->HSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->DSSetShader(nullptr, nullptr, 0);
+        m_d3d11Context->PSSetShaderResources(0, 1, &srcSrv);
+        m_d3d11Context->PSSetSamplers(0, 1, &m_sampler);
+        m_d3d11Context->PSSetConstantBuffers(0, 1, &m_cbParams);
+        m_d3d11Context->Draw(3, 0);
+    }
+
+    m_d3d11Context->CopyResource(stgTex, rtTex);
+    bool saved = false;
+    D3D11_MAPPED_SUBRESOURCE readMap{};
+    if (SUCCEEDED(m_d3d11Context->Map(stgTex, 0, D3D11_MAP_READ, 0, &readMap))) {
+        std::vector<unsigned char> rgb(static_cast<size_t>(w) * h * 3u);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* srcRow = static_cast<const uint8_t*>(readMap.pData) + static_cast<size_t>(y) * readMap.RowPitch;
+            unsigned char* dstRow = rgb.data() + static_cast<size_t>(y) * w * 3u;
+            for (uint32_t x = 0; x < w; ++x) {
+                dstRow[x * 3u + 0u] = srcRow[x * 4u + 0u];
+                dstRow[x * 3u + 1u] = srcRow[x * 4u + 1u];
+                dstRow[x * 3u + 2u] = srcRow[x * 4u + 2u];
+            }
+        }
+        m_d3d11Context->Unmap(stgTex, 0);
+        saved = TMVSBridge::WriteRgbPng(fullPathW, rgb.data(), static_cast<int>(w), static_cast<int>(h));
+    }
+    stgTex->Release();
+    rtView->Release();
+    rtTex->Release();
+
+    if (saved) {
+        std::lock_guard<std::mutex> lock(m_photoToastMutex);
+        swprintf_s(m_lastPhotoToast, L"%s", fileName);
+        m_lastPhotoToastMs = GetTickCount64();
+        LOG("VR Photo Mode saved clean PNG: %s (%ux%u)", fullPathA, w, h);
+    } else {
+        LOG("WARNING: VR Photo Mode failed to write PNG: %s", fullPathA);
+    }
+    return saved;
+}
+
 bool OpenXRManager::GetSmHudAnchorFrame(int anchorMode, XrPosef& outFrame, bool& outIsViewSpace) const {
     outIsViewSpace = false;
     outFrame = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
@@ -6496,8 +7009,10 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool inShootMania, boo
     constexpr float kRad2Deg = 57.2957795f;
     const int mode = m_repositionMode.load(std::memory_order_acquire);
     const bool isSmHud = (mode >= REPOS_MODE_SM_HUD_BASE && mode <= REPOS_MODE_SM_HUD_END);
-    const bool validModeCtx = isSmHud ? inShootMania : inRace;
-    if (mode < 1 || mode > REPOS_MODE_SM_HUD_END || !validModeCtx) {
+    const bool isChat  = (mode == REPOS_MODE_CHAT);
+    const bool isPt    = (mode == REPOS_MODE_PASSTHROUGH);
+    const bool validModeCtx = isPt ? true : (isChat ? (inRace || inShootMania) : (isSmHud ? inShootMania : inRace));
+    if (mode < 1 || mode > REPOS_MODE_PASSTHROUGH || !validModeCtx) {
         m_repositionMode.store(0, std::memory_order_release);
         m_reposDragging = false;
         if (m_reposDirty) {
@@ -6595,7 +7110,31 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool inShootMania, boo
 
         std::lock_guard<std::mutex> lock(GetVRConfigMutex());
         VRConfig& cfg = GetVRConfig();
-        if (!isWheel && !isMirror) {
+        if (isChat) {
+            HudPanelPose& cp = cfg.chatPose;
+            cp.offX = relPos.x;
+            cp.offY = relPos.y;
+            cp.offZ = relPos.z;
+            cp.pitchDeg = pitchDeg;
+            cp.yawDeg = yawDeg;
+            if (std::fabs(sizeDelta) > 1e-4f) {
+                cp.width += sizeDelta;
+            }
+            cp = ClampHudPanelPose(cp);
+        } else if (isPt) {
+            HudPanelPose& pp = cfg.mrPassthroughPose;
+            pp.offX = relPos.x;
+            pp.offY = relPos.y;
+            pp.offZ = relPos.z;
+            pp.pitchDeg = pitchDeg;
+            pp.yawDeg = yawDeg;
+            if (std::fabs(sizeDelta) > 1e-4f) {
+                const float oldW = (std::max)(pp.width, 0.16f);
+                pp.width = std::clamp(pp.width + sizeDelta, 0.16f, 1.50f);
+                cfg.mrPassthroughHeight = std::clamp(cfg.mrPassthroughHeight * (pp.width / oldW), 0.12f, 0.85f);
+            }
+            pp = ClampHudPanelPose(pp);
+        } else if (!isWheel && !isMirror) {
             HudPanelPose& hp = cfg.hudPanels[panelIdx];
             hp.offX = relPos.x;
             hp.offY = relPos.y;
@@ -6668,7 +7207,9 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool inShootMania, boo
                         rYaw = m_hasRecentered ? m_recenterYaw : 0.0f;
                     }
                     const XrQuaternionf rYawQ{ 0.0f, std::sin(0.5f * rYaw), 0.0f, std::cos(0.5f * rYaw) };
-                    const HudPanelPose defPose = isMirror ? GetDefaultMirrorPose() : GetDefaultHudPanelPose(panelIdx);
+                    const HudPanelPose defPose = isChat ? GetDefaultChatPose()
+                                                        : (isPt ? GetDefaultPassthroughPose()
+                                                                : (isMirror ? GetDefaultMirrorPose() : GetDefaultHudPanelPose(panelIdx)));
                     const float uprightPitchDeg = isWheel ? -22.0f : defPose.pitchDeg;
                     const float uprightYawDeg = isWheel ? 0.0f : defPose.yawDeg;
                     const XrQuaternionf localQ = NormalizeQuatXR(MulQuatXR(
@@ -6694,7 +7235,9 @@ void OpenXRManager::UpdateRepositionControls(bool inRace, bool inShootMania, boo
             TriggerHapticPulse((dh >= 0 && dh <= 1) ? dh : 1, 0.35f, 18);
             LOG("Saved Grab-to-Place pose (%s)",
                 isSmHud ? "ShootMania HUD Panel"
-                        : (isWheel ? "Air Wheel" : (isMirror ? "Rearview Mirror" : "Race HUD Panel")));
+                        : (isChat ? "VR Chat HUD"
+                                  : (isPt ? "MR Passthrough Window"
+                                          : (isWheel ? "Air Wheel" : (isMirror ? "Rearview Mirror" : "Race HUD Panel")))));
         }
     } else {
         if (isSmHud) {
@@ -6987,8 +7530,18 @@ void OpenXRManager::FlushHaptics(bool inRace, bool inShootMania) {
                     if (smHud.hitTakenEventSeq != m_smPrevHitTakenSeq) {
                         m_smPrevHitTakenSeq = smHud.hitTakenEventSeq;
                         const float hitAmp = std::clamp((0.75f + 0.0025f * static_cast<float>(smHud.lastDamageTakenDelta)) * str, 0.35f, 1.0f);
-                        TriggerHapticPulse(0, hitAmp, 115, 65.0f);
-                        TriggerHapticPulse(1, hitAmp, 115, 65.0f);
+                        float leftMul = 1.0f;
+                        float rightMul = 1.0f;
+                        if (smHud.lastHitHasDir) {
+                            const float sideDot =
+                                smHud.lastHitWorldDir[0] * smHud.camLeftW[0] +
+                                smHud.lastHitWorldDir[1] * smHud.camLeftW[1] +
+                                smHud.lastHitWorldDir[2] * smHud.camLeftW[2];
+                            leftMul  = std::clamp(0.55f + 0.45f * sideDot, 0.20f, 1.0f);
+                            rightMul = std::clamp(0.55f - 0.45f * sideDot, 0.20f, 1.0f);
+                        }
+                        TriggerHapticPulse(0, std::clamp(hitAmp * leftMul, 0.15f, 1.0f), 115, 65.0f);
+                        TriggerHapticPulse(1, std::clamp(hitAmp * rightMul, 0.15f, 1.0f), 115, 65.0f);
                     }
                     if (smHud.elimEventSeq != m_smPrevElimSeq) {
                         m_smPrevElimSeq = smHud.elimEventSeq;
@@ -7151,6 +7704,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
     const int ctrlBindRecenter = cfgCopy.ctrlBindRecenter;
     const int ctrlBindPreset = cfgCopy.ctrlBindPreset;
     const int ctrlBindHandedness = cfgCopy.ctrlBindHandedness;
+    const int ctrlBindPeekHud = cfgCopy.ctrlBindPeekHud;
+    const int ctrlBindPassthrough = cfgCopy.ctrlBindPassthrough;
     const bool cockpitRestrictedOut = cfgCopy.cockpitOnlyWheelAndHud && !IsCockpitCameraPreset(cfgCopy.presetIndex);
     const bool inSpectatorReplay = inRace && !quadInteractive && GameHooks::IsInstalled() && GameHooks::IsSpectatorOrReplay();
     const bool inTabletop = inSpectatorReplay && GameHooks::IsTabletopDioramaActive();
@@ -7266,7 +7821,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         m_lastTrigL = 0.0f;
         m_lastTrigR = 0.0f;
         m_laserHitValid = false;
-        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+        m_peekHudHeld = false;
         m_menuComboDownMs = 0;
         m_menuComboLatched = false;
         m_prevRawBtnA = false;
@@ -7578,7 +8134,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         }
         m_wheelVisual.visible = false;
         m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
-        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+        m_peekHudHeld = false;
         nextIn.active = false;
         nextIn.inRace = false;
         nextIn.suppressXInput = true;
@@ -7598,10 +8155,16 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
 
     const int curRepos = m_repositionMode.load(std::memory_order_acquire);
     if (curRepos != 0) {
-        const bool isSmRepos = (curRepos >= REPOS_MODE_SM_HUD_BASE && curRepos <= REPOS_MODE_SM_HUD_END);
-        const bool validReposCtx = isSmRepos
-            ? (inShootMania && !quadInteractive)
-            : (inRace && !quadInteractive && !inTabletop);
+        const bool isSmRepos   = (curRepos >= REPOS_MODE_SM_HUD_BASE && curRepos <= REPOS_MODE_SM_HUD_END);
+        const bool isChatRepos = (curRepos == REPOS_MODE_CHAT);
+        const bool isPtRepos   = (curRepos == REPOS_MODE_PASSTHROUGH);
+        const bool validReposCtx = isPtRepos
+            ? !quadInteractive
+            : (isChatRepos
+                ? ((inRace || inShootMania) && !quadInteractive && !inTabletop)
+                : (isSmRepos
+                    ? (inShootMania && !quadInteractive)
+                    : (inRace && !quadInteractive && !inTabletop)));
         if (!validReposCtx) {
             StartRepositionMode(0);
         } else {
@@ -7612,7 +8175,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
                 m_smLastTurnQpc = 0;
             }
             m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
-            m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+            m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+            m_peekHudHeld = false;
             nextIn.active = false;
             nextIn.inRace = false;
             nextIn.suppressXInput = true;
@@ -7671,6 +8235,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         const bool scRecenter = !suppressRecenterForSm && evalCtrlBtn(ctrlBindRecenter);
         const bool scPreset   = evalCtrlBtn(ctrlBindPreset);
         const bool scHand     = evalCtrlBtn(ctrlBindHandedness);
+        const bool scPeekHud  = evalCtrlBtn(ctrlBindPeekHud);
+        const bool scPtToggle = evalCtrlBtn(ctrlBindPassthrough);
 
         if (scRecenter && !m_prevCtrlShortcut[0]) {
             RecenterAll();
@@ -7692,9 +8258,25 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
             TriggerHapticPulse(hapticHandForBind(ctrlBindPreset, 1), 0.50f, 40);
             LOG("VR Controller Shortcut: Preset -> %s", name);
         }
+        if (scPtToggle && !m_prevCtrlShortcut[4]) {
+            bool newPt = false;
+            {
+                std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+                VRConfig& cfg = GetVRConfig();
+                cfg.enableMrPassthrough = !cfg.enableMrPassthrough;
+                newPt = cfg.enableMrPassthrough;
+                SaveVRConfigUnlocked(cfg);
+            }
+            VRSettingsUI::Get().MarkDirty();
+            TriggerHapticPulse(hapticHandForBind(ctrlBindPassthrough, 0), 0.40f, 30);
+            LOG("VR Controller Shortcut: MR Passthrough -> %s", newPt ? "ON" : "OFF");
+        }
+        m_peekHudHeld = scPeekHud;
         m_prevCtrlShortcut[0] = scRecenter;
         m_prevCtrlShortcut[1] = scPreset;
         m_prevCtrlShortcut[2] = scHand;
+        m_prevCtrlShortcut[3] = scPeekHud;
+        m_prevCtrlShortcut[4] = scPtToggle;
 
         // Release-edge short tap emits a clean 90ms pulse when A / Menu is shared with VR hold toggle
         if (deferA && !btnA && m_prevRawBtnA && !m_btnAConsumedByMenu) {
@@ -7710,7 +8292,13 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         nextIn.inRace = (inRace || smCombatActive) && !quadInteractive;
         nextIn.suppressXInput = (inShootMania && quadInteractive);
         nextIn.suppressRightStickDpad = smCombatActive;
-        nextIn.steerX = smCombatActive ? 0.0f : ApplyDeadzone(stickL.x, deadzone);
+        float rawSteer = ApplyDeadzone(stickL.x, deadzone);
+        if (std::fabs(rawSteer) > 0.0f) {
+            const float sign = (rawSteer >= 0.0f) ? 1.0f : -1.0f;
+            rawSteer = sign * std::pow(std::fabs(rawSteer), std::clamp(cfgCopy.steerNonLinearity, 1.0f, 2.5f))
+                            * std::clamp(cfgCopy.steerCap, 0.20f, 1.00f);
+        }
+        nextIn.steerX = smCombatActive ? 0.0f : rawSteer;
         nextIn.leftStickY = smCombatActive ? 0.0f : ApplyDeadzone(stickL.y, deadzone);
         nextIn.rightStickX = smCombatActive ? 0.0f : ApplyDeadzone(stickR.x, deadzone);
         nextIn.rightStickY = smCombatActive ? 0.0f : ApplyDeadzone(stickR.y, deadzone);
@@ -7825,7 +8413,38 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         }
         m_lastWheelUpdateMs = nowWheel;
 
-        if (inTabletop) {
+        if (inSpectatorReplay && GameHooks::IsPhotoModeActive()) {
+            const ULONGLONG nowPh = GetTickCount64();
+            float dtPh = 0.011f;
+            if (m_lastPhotoTickMs != 0 && nowPh >= m_lastPhotoTickMs) {
+                dtPh = std::clamp(static_cast<float>(nowPh - m_lastPhotoTickMs) / 1000.0f, 0.001f, 0.05f);
+            }
+            m_lastPhotoTickMs = nowPh;
+            const float lxPh = ApplyDeadzone(stickL.x, deadzone);
+            const float lyPh = ApplyDeadzone(stickL.y, deadzone);
+            const float rxPh = ApplyDeadzone(stickR.x, deadzone);
+            const float ryPh = ApplyDeadzone(stickR.y, deadzone);
+            const float moveSpeed = (gripL > 0.55f || gripR > 0.55f) ? 16.0f : 6.0f;
+            if (std::fabs(lxPh) > 0.0f || std::fabs(lyPh) > 0.0f || std::fabs(rxPh) > 0.0f || std::fabs(ryPh) > 0.0f) {
+                GameHooks::ApplyPhotoCamMove(lxPh * moveSpeed * dtPh, ryPh * moveSpeed * dtPh,
+                                             lyPh * moveSpeed * dtPh, -rxPh * 1.45f * dtPh);
+            }
+            if (btnA && !m_prevPhotoBtnA) {
+                RequestCleanPhotoCapture();
+                TriggerHapticPulse(1, 0.55f, 35);
+            }
+            m_prevPhotoBtnA = btnA;
+            if (btnB && !m_prevTabletopBtnB) {
+                SendReplayPauseToggle();
+                TriggerHapticPulse(1, 0.30f, 20);
+            }
+            m_prevTabletopBtnB = btnB;
+            nextIn.active = false;
+            nextIn.inRace = false;
+            nextIn.suppressXInput = true;
+            nextIn.suppressGripButtons = true;
+        } else if (inTabletop) {
+            m_prevPhotoBtnA = false;
             UpdateTabletopReplayControls(gripL > 0.55f, gripR > 0.55f,
                                          stickL.x, stickL.y, stickR.x, stickR.y,
                                          btnX, btnB, deadzone);
@@ -7834,6 +8453,7 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
             nextIn.suppressXInput = true;
             nextIn.suppressGripButtons = true;
         } else {
+            m_prevPhotoBtnA = false;
             if (inSpectatorReplay && cfgCopy.enableTabletopReplay) {
                 if (btnB && !m_prevTabletopBtnB) {
                     TabletopCameraDelta delta{};
@@ -7899,7 +8519,10 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         }
         m_lastTrigL = trigL;
         m_lastTrigR = trigR;
-        UpdateLaserPointer(quadInteractive, quadPose, quadW, quadH, trigL, trigR);
+        const bool cylOkCtrl = m_extCompositionLayerCylinder && m_cylinderRuntimeOk;
+        const float ctrlCurveDeg = (cylOkCtrl && !inEditor)
+            ? std::clamp(cfgCopy.screenCurveDeg, 0.0f, 70.0f) : 0.0f;
+        UpdateLaserPointer(quadInteractive, quadPose, quadW, quadH, trigL, trigR, ctrlCurveDeg);
         if (smCombatActive) {
             m_ctrlVisuals[0].isActivePointer = false;
             m_ctrlVisuals[0].laserMode = 0;
@@ -7923,7 +8546,8 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
         m_wheelVisual.visible = false;
         m_airWheelGrabbed[0] = m_airWheelGrabbed[1] = false;
         m_airWheelPrevNear[0] = m_airWheelPrevNear[1] = false;
-        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = false;
+        m_prevCtrlShortcut[0] = m_prevCtrlShortcut[1] = m_prevCtrlShortcut[2] = m_prevCtrlShortcut[3] = m_prevCtrlShortcut[4] = false;
+        m_peekHudHeld = false;
         nextIn.active = false;
         nextIn.inRace = false;
         nextIn.suppressXInput = true;
@@ -7947,7 +8571,7 @@ void OpenXRManager::UpdateControllers(bool inRace, bool inShootMania, bool quadI
     m_prevRawBtnMenu = btnMenu;
 }
 
-void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH, float trigL, float trigR) {
+void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH, float trigL, float trigR, float curveDeg) {
     m_laserHitValid = false;
     if (!quadInteractive || !m_actionsInitialized ||
         m_sessionState != XR_SESSION_STATE_FOCUSED ||
@@ -7972,6 +8596,13 @@ void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quad
     const XrVector3f qRight  = RotateVecXR(quadPose.orientation, { 1.0f, 0.0f, 0.0f });
     const XrVector3f qUp     = RotateVecXR(quadPose.orientation, { 0.0f, 1.0f, 0.0f });
     const XrVector3f qNormal = RotateVecXR(quadPose.orientation, { 0.0f, 0.0f, 1.0f });
+    auto dot3 = [](const XrVector3f& a, const XrVector3f& b) -> float {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+    const bool useCylinderRay = (curveDeg >= 1.0f);
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float cylAngle = useCylinderRay ? std::clamp(curveDeg * kDegToRad, 0.08f, 1.40f) : 0.0f;
+    const float cylRadius = useCylinderRay ? (quadW / cylAngle) : 0.0f;
 
     bool hitValid[2] = { false, false };
     float hitU[2] = { 0.5f, 0.5f };
@@ -7999,24 +8630,65 @@ void OpenXRManager::UpdateLaserPointer(bool quadInteractive, const XrPosef& quad
         XrVector3f orig = loc.pose.position;
         XrVector3f dir  = RotateVecXR(loc.pose.orientation, { 0.0f, 0.0f, -1.0f });
 
-        float denom = dir.x * qNormal.x + dir.y * qNormal.y + dir.z * qNormal.z;
-        if (denom >= -1e-4f) continue; // Only hit front side of quad
+        if (useCylinderRay) {
+            const XrVector3f ocW{ orig.x - qCenter.x, orig.y - qCenter.y, orig.z - qCenter.z };
+            const XrVector3f oL{ dot3(ocW, qRight), dot3(ocW, qUp), dot3(ocW, qNormal) };
+            const XrVector3f dL{ dot3(dir, qRight), dot3(dir, qUp), dot3(dir, qNormal) };
+            const float oz = oL.z - cylRadius;
+            const float qa = dL.x * dL.x + dL.z * dL.z;
+            if (qa <= 1e-6f) continue;
+            const float qb = 2.0f * (oL.x * dL.x + oz * dL.z);
+            const float qc = oL.x * oL.x + oz * oz - cylRadius * cylRadius;
+            const float disc = qb * qb - 4.0f * qa * qc;
+            if (disc < 0.0f) continue;
+            const float sqrtDisc = std::sqrt(disc);
+            const float inv2a = 0.5f / qa;
+            const float ts[2] = { (-qb - sqrtDisc) * inv2a, (-qb + sqrtDisc) * inv2a };
+            float bestT = 1e9f;
+            float bestU = 0.0f, bestV = 0.0f;
+            bool found = false;
+            for (float tc : ts) {
+                if (tc <= 0.05f || tc >= 25.0f || tc >= bestT) continue;
+                const float hitX = oL.x + dL.x * tc;
+                const float zRel = oz + dL.z * tc;
+                if (zRel >= -1e-4f) continue;
+                if ((dL.x * hitX + dL.z * zRel) <= 0.0f) continue;
+                const float theta = std::atan2(hitX, -zRel);
+                const float u = 0.5f + theta / cylAngle;
+                const float v = 0.5f - (oL.y + dL.y * tc) / quadH;
+                if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                    bestT = tc;
+                    bestU = u;
+                    bestV = v;
+                    found = true;
+                }
+            }
+            if (found) {
+                hitValid[h] = true;
+                hitU[h] = bestU;
+                hitV[h] = bestV;
+                hitDist[h] = bestT;
+            }
+        } else {
+            float denom = dir.x * qNormal.x + dir.y * qNormal.y + dir.z * qNormal.z;
+            if (denom >= -1e-4f) continue; // Only hit front side of quad
 
-        XrVector3f oc{ qCenter.x - orig.x, qCenter.y - orig.y, qCenter.z - orig.z };
-        float t = (oc.x * qNormal.x + oc.y * qNormal.y + oc.z * qNormal.z) / denom;
-        if (t <= 0.05f || t >= 25.0f) continue;
+            XrVector3f oc{ qCenter.x - orig.x, qCenter.y - orig.y, qCenter.z - orig.z };
+            float t = (oc.x * qNormal.x + oc.y * qNormal.y + oc.z * qNormal.z) / denom;
+            if (t <= 0.05f || t >= 25.0f) continue;
 
-        XrVector3f hit{ orig.x + dir.x * t, orig.y + dir.y * t, orig.z + dir.z * t };
-        XrVector3f rel{ hit.x - qCenter.x, hit.y - qCenter.y, hit.z - qCenter.z };
-        float localX = rel.x * qRight.x + rel.y * qRight.y + rel.z * qRight.z;
-        float localY = rel.x * qUp.x    + rel.y * qUp.y    + rel.z * qUp.z;
-        float u = 0.5f + localX / quadW;
-        float v = 0.5f - localY / quadH;
-        if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
-            hitValid[h] = true;
-            hitU[h] = u;
-            hitV[h] = v;
-            hitDist[h] = t;
+            XrVector3f hit{ orig.x + dir.x * t, orig.y + dir.y * t, orig.z + dir.z * t };
+            XrVector3f rel{ hit.x - qCenter.x, hit.y - qCenter.y, hit.z - qCenter.z };
+            float localX = rel.x * qRight.x + rel.y * qRight.y + rel.z * qRight.z;
+            float localY = rel.x * qUp.x    + rel.y * qUp.y    + rel.z * qUp.z;
+            float u = 0.5f + localX / quadW;
+            float v = 0.5f - localY / quadH;
+            if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                hitValid[h] = true;
+                hitU[h] = u;
+                hitV[h] = v;
+                hitDist[h] = t;
+            }
         }
     }
 
@@ -8290,36 +8962,123 @@ bool OpenXRManager::BeginNextXRFrame() {
     return true;
 }
 
+namespace {
+
+const XrCompositionLayerBaseHeader* BuildCurvedOrFlatLayer(
+    const XrCompositionLayerQuad& q,
+    XrCompositionLayerCylinderKHR& cylOut,
+    float curveDeg,
+    bool cylinderAllowed) {
+    if (cylinderAllowed && curveDeg >= 1.0f && q.size.width > 0.05f && q.size.height > 0.05f) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float centralAngle = std::clamp(curveDeg * kDegToRad, 0.08f, 1.40f);
+        const float radius = q.size.width / centralAngle;
+        const XrVector3f qNormal = RotateVecXR(q.pose.orientation, { 0.0f, 0.0f, 1.0f });
+        cylOut = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
+        cylOut.next = nullptr;
+        cylOut.layerFlags = q.layerFlags;
+        cylOut.space = q.space;
+        cylOut.eyeVisibility = q.eyeVisibility;
+        cylOut.subImage = q.subImage;
+        cylOut.pose.orientation = q.pose.orientation;
+        cylOut.pose.position = {
+            q.pose.position.x + qNormal.x * radius,
+            q.pose.position.y + qNormal.y * radius,
+            q.pose.position.z + qNormal.z * radius
+        };
+        cylOut.radius = radius;
+        cylOut.centralAngle = centralAngle;
+        cylOut.aspectRatio = q.size.width / q.size.height;
+        return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylOut);
+    }
+    return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
+}
+
+} // namespace
+
 void OpenXRManager::SubmitEndFrame(const XrFrameEndInfo& endInfo) {
     XrResult res = m_xrEndFrame(m_session, &endInfo);
-    if (XR_FAILED(res) && endInfo.layerCount > 0 && endInfo.layers && endInfo.layers[0] &&
-        endInfo.layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-        const auto* origProj = reinterpret_cast<const XrCompositionLayerProjection*>(endInfo.layers[0]);
+    const XrCompositionLayerBaseHeader* const* curLayers = endInfo.layers;
+    const uint32_t curCount = (endInfo.layerCount <= 24u) ? endInfo.layerCount : 24u;
+
+    XrCompositionLayerProjectionView viewsNoDepth[2] = {};
+    XrCompositionLayerProjection projNoDepth{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+    const XrCompositionLayerBaseHeader* depthRetryLayers[24] = {};
+
+    int projIdx = -1;
+    if (curLayers) {
+        for (uint32_t i = 0; i < curCount; ++i) {
+            if (curLayers[i] && curLayers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                projIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    if (XR_FAILED(res) && projIdx >= 0 && curLayers[projIdx]) {
+        const auto* origProj = reinterpret_cast<const XrCompositionLayerProjection*>(curLayers[projIdx]);
         if (origProj->viewCount >= 2 && origProj->views &&
             (origProj->views[0].next != nullptr || origProj->views[1].next != nullptr)) {
-            XrCompositionLayerProjectionView viewsNoDepth[2] = {
-                origProj->views[0],
-                origProj->views[1]
-            };
+            viewsNoDepth[0] = origProj->views[0];
+            viewsNoDepth[1] = origProj->views[1];
             viewsNoDepth[0].next = nullptr;
             viewsNoDepth[1].next = nullptr;
 
-            XrCompositionLayerProjection projNoDepth = *origProj;
+            projNoDepth = *origProj;
             projNoDepth.views = viewsNoDepth;
 
-            const XrCompositionLayerBaseHeader* retryLayers[20] = {};
-            const uint32_t count = (endInfo.layerCount <= 20u) ? endInfo.layerCount : 20u;
-            retryLayers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projNoDepth);
-            for (uint32_t i = 1; i < count; ++i) {
-                retryLayers[i] = endInfo.layers[i];
+            for (uint32_t i = 0; i < curCount; ++i) {
+                depthRetryLayers[i] = (static_cast<int>(i) == projIdx)
+                    ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projNoDepth)
+                    : curLayers[i];
             }
 
             XrFrameEndInfo retryInfo = endInfo;
-            retryInfo.layerCount = count;
-            retryInfo.layers = retryLayers;
+            retryInfo.layerCount = curCount;
+            retryInfo.layers = depthRetryLayers;
 
             LOG("WARNING: xrEndFrame rejected depth layer (res=%d); disabling XR depth submission and retrying", res);
             m_depthRuntimeOk = false;
+            curLayers = depthRetryLayers;
+            res = m_xrEndFrame(m_session, &retryInfo);
+        }
+    }
+
+    if (XR_FAILED(res) && curCount > 0 && curLayers) {
+        bool hasCyl = false;
+        XrCompositionLayerQuad flatQuads[24];
+        const XrCompositionLayerBaseHeader* flatRetryLayers[24] = {};
+        for (uint32_t i = 0; i < curCount; ++i) {
+            if (curLayers[i] && curLayers[i]->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+                const auto* cyl = reinterpret_cast<const XrCompositionLayerCylinderKHR*>(curLayers[i]);
+                const XrVector3f qNormal = RotateVecXR(cyl->pose.orientation, { 0.0f, 0.0f, 1.0f });
+                const float arcW = cyl->radius * cyl->centralAngle;
+                const float arcH = (cyl->aspectRatio > 1e-4f) ? (arcW / cyl->aspectRatio) : arcW;
+                flatQuads[i] = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+                flatQuads[i].next = nullptr;
+                flatQuads[i].layerFlags = cyl->layerFlags;
+                flatQuads[i].space = cyl->space;
+                flatQuads[i].eyeVisibility = cyl->eyeVisibility;
+                flatQuads[i].subImage = cyl->subImage;
+                flatQuads[i].pose.orientation = cyl->pose.orientation;
+                flatQuads[i].pose.position = {
+                    cyl->pose.position.x - qNormal.x * cyl->radius,
+                    cyl->pose.position.y - qNormal.y * cyl->radius,
+                    cyl->pose.position.z - qNormal.z * cyl->radius
+                };
+                flatQuads[i].size = { arcW, arcH };
+                flatRetryLayers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flatQuads[i]);
+                hasCyl = true;
+            } else {
+                flatRetryLayers[i] = curLayers[i];
+            }
+        }
+        if (hasCyl) {
+            XrFrameEndInfo retryInfo = endInfo;
+            retryInfo.layerCount = curCount;
+            retryInfo.layers = flatRetryLayers;
+            LOG("WARNING: xrEndFrame rejected cylinder layer (res=%d); flattening to Quad and retrying", res);
+            m_cylinderRuntimeOk = false;
             res = m_xrEndFrame(m_session, &retryInfo);
         }
     }
@@ -8440,6 +9199,11 @@ void OpenXRManager::PollHotkeys() {
                     (curMods == binds[i].mods);
         pressed[i] = down && !m_prevKeyState[i];
         m_prevKeyState[i] = down;
+    }
+    g_peekHudKeyHeld.store(m_prevKeyState[HK_PEEK_HUD], std::memory_order_relaxed);
+    if (pressed[HK_TAKE_PHOTO]) {
+        RequestCleanPhotoCapture();
+        LOG("Hotkey TakePhoto: Requested clean PNG capture");
     }
 
     if (pressed[HK_TOGGLE_MENU]) {
@@ -8883,7 +9647,9 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         inTabletop && !settingsOpen && enableControllers && m_actionsInitialized;
     const bool allowReposCtrlOverlay =
         wantFullVR && !settingsOpen && enableControllers && m_actionsInitialized &&
-        ((inRace && !inTabletop && (reposMode != 0)) ||
+        ((reposMode == REPOS_MODE_PASSTHROUGH) ||
+         (reposMode == REPOS_MODE_CHAT && (inRace || inShootMania) && !inTabletop) ||
+         (inRace && !inTabletop && (reposMode != 0)) ||
          (inShootMania && (reposMode >= REPOS_MODE_SM_HUD_BASE && reposMode <= REPOS_MODE_SM_HUD_END)));
     const bool allowAirWheelOverlay =
         showAirWheelOverlay && ((reposMode == 0) || (enableControllers && m_actionsInitialized));
@@ -9084,7 +9850,10 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             return;
         }
 
+        const bool cylinderAllowed = m_extCompositionLayerCylinder && m_cylinderRuntimeOk;
+        const float effCurveDeg = cylinderAllowed ? std::clamp(cfgCopy.screenCurveDeg, 0.0f, 70.0f) : 0.0f;
         XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerCylinderKHR quadCylLayer{ XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
         XrCompositionLayerQuad settingsQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad perfQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerProjection ctrlProjLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
@@ -9104,7 +9873,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             }
             if (BlitUIQuadToSwapchain(m_quadSwapchain, m_copySRV, bbDesc.Width, bbDesc.Height,
                                       effCursorU, effCursorV, effCursorVis, true, m_laserHitValid,
-                                      0.0f, 0.0f, 1.0f, 1.0f, false, false, false, fadeBlack)) {
+                                      0.0f, 0.0f, 1.0f, 1.0f, false, false, false, fadeBlack, 1.0f)) {
                 quadLayer.layerFlags = 0;
                 quadLayer.space = m_localSpace;
                 quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -9116,7 +9885,13 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 };
                 quadLayer.pose = m_quadAnchorPose;
                 quadLayer.size = { qw, qh };
-                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quadLayer);
+                const XrCompositionLayerBaseHeader* screenLayer =
+                    BuildCurvedOrFlatLayer(quadLayer, quadCylLayer, effCurveDeg, cylinderAllowed);
+                if (screenLayer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && !m_loggedFirstCylinder) {
+                    m_loggedFirstCylinder = true;
+                    LOG("OpenXR Curved Cylinder Screen active (angle=%.1f deg, radius=%.2fm)", effCurveDeg, quadCylLayer.radius);
+                }
+                layers[layerCount++] = screenLayer;
             }
 
             if (settingsOpen && m_settingsQuadValid &&
@@ -9178,7 +9953,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             }
         }
 
-        if (settingsOpen) {
+        if (settingsOpen && !cfgCopy.hideMenuOnMirror) {
             VRSettingsUI::Get().RenderToBackBuffer(gameBackBuffer);
         }
 
@@ -9320,7 +10095,9 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
     ID3D11ShaderResourceView* worldEyeSRV = nullptr;
     if (m_frameState.shouldRender) {
-        if ((cfgCopy.desktopMirrorMode == VR_MIRROR_STABILIZED || cfgCopy.desktopMirrorMode == VR_MIRROR_SINGLE_EYE) &&
+        if ((cfgCopy.desktopMirrorMode == VR_MIRROR_STABILIZED ||
+             cfgCopy.desktopMirrorMode == VR_MIRROR_CINEMA ||
+             cfgCopy.desktopMirrorMode == VR_MIRROR_SINGLE_EYE) &&
             (useDualFrame || eye == 1u || !m_mirrorHasFrame) &&
             EnsureMirrorTexture(bbDesc, m_ovBbFmt)) {
             if (bbDesc.SampleDesc.Count > 1) {
@@ -9344,6 +10121,24 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             worldEyeSRV = m_copySRV;
         }
 
+        const bool wantPt = cfgCopy.enableMrPassthrough &&
+                            (!cfgCopy.mrPassthroughCockpitOnly || IsCockpitCameraPreset(cfgCopy.presetIndex) || reposMode == REPOS_MODE_PASSTHROUGH) &&
+                            !inTabletop && (inRace || reposMode == REPOS_MODE_PASSTHROUGH);
+        const bool fbPtActive = wantPt && EnsurePassthroughState(true);
+        const bool alphaPtActive = wantPt && !fbPtActive && m_supportsAlphaBlend;
+        if (!wantPt) {
+            EnsurePassthroughState(false);
+        }
+        const bool maskPtEyes = fbPtActive || alphaPtActive || (reposMode == REPOS_MODE_PASSTHROUGH);
+        VRConfig ptMaskCfg = cfgCopy;
+        if (!fbPtActive && !alphaPtActive) {
+            ptMaskCfg.mrPassthroughOpacity = 0.0f;
+        }
+
+        if (m_photoCapturePending.exchange(false, std::memory_order_acq_rel) && worldEyeSRV) {
+            CaptureCleanPhotoPng(worldEyeSRV, bbDesc.Width, bbDesc.Height, bbDesc.Format);
+        }
+
         if (useDualFrame) {
             m_aerCaptured[0] = false;
             m_aerCaptured[1] = false;
@@ -9353,14 +10148,16 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             if (m_dualLeftSRV && BlitSRVToSwapchain(m_eyeSwapchains[0], m_dualLeftSRV, 0.0f, 0.0f, 1.0f, 1.0f,
                                                      vigStrength, vigInner, vigOuter,
                                                      cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
-                                                     cfgCopy.vrUpscalerMode)) {
+                                                     cfgCopy.vrUpscalerMode,
+                                                     maskPtEyes, 0, &leftViewDual, &ptMaskCfg, reposMode == REPOS_MODE_PASSTHROUGH)) {
                 m_aerViews[0] = leftViewDual;
                 m_aerCaptured[0] = true;
             }
             if (worldEyeSRV && BlitSRVToSwapchain(m_eyeSwapchains[1], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
                                                   vigStrength, vigInner, vigOuter,
                                                   cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
-                                                  cfgCopy.vrUpscalerMode)) {
+                                                  cfgCopy.vrUpscalerMode,
+                                                  maskPtEyes, 1, &currentView, &ptMaskCfg, reposMode == REPOS_MODE_PASSTHROUGH)) {
                 m_aerViews[1] = currentView;
                 m_aerCaptured[1] = true;
             }
@@ -9392,7 +10189,8 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             if (worldEyeSRV && BlitSRVToSwapchain(m_eyeSwapchains[eye], worldEyeSRV, 0.0f, 0.0f, 1.0f, 1.0f,
                                                   vigStrength, vigInner, vigOuter,
                                                   cfgCopy.casSharpening, bbDesc.Width, bbDesc.Height, fadeBlack,
-                                                  cfgCopy.vrUpscalerMode)) {
+                                                  cfgCopy.vrUpscalerMode,
+                                                  maskPtEyes, static_cast<int>(eye), &currentView, &ptMaskCfg, reposMode == REPOS_MODE_PASSTHROUGH)) {
                 m_aerViews[eye] = currentView;
                 m_aerCaptured[eye] = true;
                 if (haveDepthSwapchains) {
@@ -9417,9 +10215,12 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         const VRPerfMetrics perfMetrics = BuildPerfMetrics(cfgCopy);
 
         XrCompositionLayerProjectionView projViews[2] = {};
+        const bool cylinderAllowed = m_extCompositionLayerCylinder && m_cylinderRuntimeOk;
+        const float effCurveDeg = cylinderAllowed ? std::clamp(cfgCopy.screenCurveDeg, 0.0f, 70.0f) : 0.0f;
         XrCompositionLayerDepthInfoKHR depthInfos[2] = {};
         XrCompositionLayerProjection projLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
         XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerCylinderKHR quadCylLayer{ XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
         XrCompositionLayerQuad overlayQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad hudQuadLayers[HUD_PANEL_COUNT];
         for (int p = 0; p < HUD_PANEL_COUNT; ++p) {
@@ -9427,11 +10228,21 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
         }
         XrCompositionLayerQuad settingsQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad rearMirrorQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerQuad chatQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerQuad smHitQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
         XrCompositionLayerQuad perfQuadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+        XrCompositionLayerPassthroughFB fbPtLayer{ XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB };
         XrCompositionLayerProjection ctrlProjLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
         XrCompositionLayerProjectionView ctrlProjViews[2] = {};
-        const XrCompositionLayerBaseHeader* layers[20] = {};
+        const XrCompositionLayerBaseHeader* layers[24] = {};
         uint32_t layerCount = 0;
+
+        const bool wantPtSubmit = cfgCopy.enableMrPassthrough &&
+                                  (!cfgCopy.mrPassthroughCockpitOnly || IsCockpitCameraPreset(cfgCopy.presetIndex) || reposMode == REPOS_MODE_PASSTHROUGH) &&
+                                  !inTabletop && (inRace || reposMode == REPOS_MODE_PASSTHROUGH);
+        const bool submitFbPt = wantPtSubmit && m_fbPassthroughActive && (m_fbPassthroughLayer != XR_NULL_HANDLE);
+        const bool submitAlphaPt = wantPtSubmit && !submitFbPt && m_supportsAlphaBlend;
+        const bool peekHudActive = m_peekHudHeld || g_peekHudKeyHeld.load(std::memory_order_relaxed);
 
         if (m_frameState.shouldRender) {
             const bool attachDepth = wantDepth && m_depthRuntimeOk &&
@@ -9482,6 +10293,12 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                     depthInfos[0].nearZ, depthInfos[0].farZ,
                     m_depthSwapchains[0].width, m_depthSwapchains[0].height);
             }
+            if (submitFbPt) {
+                fbPtLayer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                fbPtLayer.layerHandle = m_fbPassthroughLayer;
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&fbPtLayer);
+            }
+            projLayer.layerFlags = (submitFbPt || submitAlphaPt) ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0u;
             projLayer.space = m_localSpace;
             projLayer.viewCount = 2;
             projLayer.views = projViews;
@@ -9500,7 +10317,8 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             if (!settingsOpen && ((!inRace && !inShootMania && !inEditor) || (inShootMania && smUiCursorMode)) &&
                 m_actionsInitialized && m_sessionState == XR_SESSION_STATE_FOCUSED) {
                 if (enableControllers) {
-                    UpdateLaserPointer(true, menuQuadPose, menuQuadW, menuQuadH, m_lastTrigL, m_lastTrigR);
+                    UpdateLaserPointer(true, menuQuadPose, menuQuadW, menuQuadH, m_lastTrigL, m_lastTrigR,
+                                       (!inEditor) ? effCurveDeg : 0.0f);
                 }
             }
 
@@ -9515,7 +10333,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
 
             const bool editorUiWanted = !inEditor || edPanel.visible;
             const bool restoreStd2d = cockpitRestrictedOut && cfgCopy.autoRestoreHudOutsideCockpit;
-            const bool suppressStandardRaceUi = inRace && cfgCopy.hideStandardRaceHud && !restoreStd2d &&
+            const bool suppressStandardRaceUi = !peekHudActive && inRace && cfgCopy.hideStandardRaceHud && !restoreStd2d &&
                                                 raceHud.valid && raceHud.isCleanRacing;
             if (inRace && cfgCopy.hideStandardRaceHud) {
                 const int curSup = suppressStandardRaceUi ? 1 : 0;
@@ -9530,7 +10348,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             } else {
                 m_lastLoggedRaceUiSuppress = -1;
             }
-            const bool suppressStandardSmUi = inShootMania && !smUiCursorMode && cfgCopy.smHideStandardHud &&
+            const bool suppressStandardSmUi = !peekHudActive && inShootMania && !smUiCursorMode && cfgCopy.smHideStandardHud &&
                                               smHud.valid && smHud.isCleanCombat;
             if (inShootMania && cfgCopy.smHideStandardHud) {
                 const int curSup = suppressStandardSmUi ? 1 : 0;
@@ -9559,7 +10377,8 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 if (BlitUIQuadToSwapchain(m_quadSwapchain, uiSrc, bbDesc.Width, bbDesc.Height,
                                           effCursorU, effCursorV, effCursorVis, false, effIsLaser,
                                           blitUMin, blitVMin, blitUSize, blitVSize,
-                                          blitSlate, blitGrab, blitDrag, fadeBlack)) {
+                                          blitSlate, blitGrab, blitDrag, fadeBlack,
+                                          inRace ? cfgCopy.hud2dOpacity : 1.0f)) {
                     quadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                     quadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                     quadLayer.subImage.swapchain = m_quadSwapchain.handle;
@@ -9604,7 +10423,13 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                         quadLayer.size = { hw, hw / aspect };
                     }
 
-                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quadLayer);
+                    const XrCompositionLayerBaseHeader* uiLayer = BuildCurvedOrFlatLayer(
+                        quadLayer, quadCylLayer, inEditor ? 0.0f : effCurveDeg, cylinderAllowed);
+                    if (uiLayer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && !m_loggedFirstCylinder) {
+                        m_loggedFirstCylinder = true;
+                        LOG("OpenXR Curved Cylinder HUD active (angle=%.1f deg, radius=%.2fm)", effCurveDeg, quadCylLayer.radius);
+                    }
+                    layers[layerCount++] = uiLayer;
                 }
             }
 
@@ -9640,7 +10465,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 for (int p = 0; p < HUD_PANEL_COUNT; ++p) {
                     const bool isReposThis = (reposMode == (p + 1));
                     if (inTabletop && !isReposThis) continue;
-                    if ((!cfgCopy.hudPanelEnabled[p] || cockpitRestrictedOut) && !isReposThis) continue;
+                    if ((!cfgCopy.hudPanelEnabled[p] || (cockpitRestrictedOut && !peekHudActive)) && !isReposThis) continue;
                     if (p == HUD_PANEL_SPLIT_BAR && !isReposThis) {
                         const bool splitVisible = raceHud.valid && (raceHud.lastCpCrossMs != 0) &&
                                                   (nowSplitMs >= raceHud.lastCpCrossMs) &&
@@ -9786,6 +10611,91 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 }
             }
 
+            if ((inRace || inShootMania) && !inTabletop &&
+                ((cfgCopy.enableChatHud && (!inShootMania || !smUiCursorMode)) || peekHudActive || reposMode == REPOS_MODE_CHAT)) {
+                VRChatSnapshot chatSnap{};
+                GameHooks::GetChatSnapshot(chatSnap);
+                float fadeAlpha = 1.0f;
+                const bool isChatRepos = (reposMode == REPOS_MODE_CHAT);
+                if (!isChatRepos && !peekHudActive && cfgCopy.chatAutoFade) {
+                    if (!chatSnap.valid || chatSnap.lineCount <= 0) {
+                        fadeAlpha = 0.0f;
+                    } else {
+                        const double ageSec = (GetTickCount64() >= chatSnap.lastChangeMs)
+                            ? static_cast<double>(GetTickCount64() - chatSnap.lastChangeMs) * 0.001 : 0.0;
+                        const double holdSec = static_cast<double>(std::clamp(cfgCopy.chatFadeSec, 3.0f, 60.0f));
+                        if (ageSec > holdSec) {
+                            fadeAlpha = static_cast<float>(std::clamp(1.0 - (ageSec - holdSec) / 1.8, 0.0, 1.0));
+                        }
+                    }
+                }
+                if (fadeAlpha > 0.02f && layerCount < 22 &&
+                    EnsureSwapchain(m_chatSwapchain, VRCockpitOverlay::kChatW, VRCockpitOverlay::kChatH, m_swapchainFormat)) {
+                    uint32_t cImgIdx = 0;
+                    XrSwapchainImageAcquireInfo acq{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+                    if (XR_SUCCEEDED(m_xrAcquireSwapchainImage(m_chatSwapchain.handle, &acq, &cImgIdx))) {
+                        XrSwapchainImageWaitInfo wt{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+                        wt.timeout = XR_INFINITE_DURATION;
+                        bool renderedChat = false;
+                        if (XR_SUCCEEDED(m_xrWaitSwapchainImage(m_chatSwapchain.handle, &wt))) {
+                            renderedChat = VRCockpitOverlay::Get().RenderChatPanelToRTV(
+                                m_chatSwapchain.rtvs[cImgIdx], VRCockpitOverlay::kChatW, VRCockpitOverlay::kChatH,
+                                IsSrgbFormat(m_swapchainFormat), chatSnap, IsRussianUiEffective(cfgCopy.uiLanguage),
+                                isChatRepos, cfgCopy.chatOpacity, fadeAlpha);
+                        }
+                        XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                        m_xrReleaseSwapchainImage(m_chatSwapchain.handle, &rel);
+                        if (renderedChat) {
+                            const float cw = std::clamp(cfgCopy.chatPose.width, 0.20f, 1.20f);
+                            chatQuadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                            chatQuadLayer.space = m_localSpace;
+                            chatQuadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                            chatQuadLayer.subImage.swapchain = m_chatSwapchain.handle;
+                            chatQuadLayer.subImage.imageRect.offset = { 0, 0 };
+                            chatQuadLayer.subImage.imageRect.extent = {
+                                static_cast<int32_t>(VRCockpitOverlay::kChatW),
+                                static_cast<int32_t>(VRCockpitOverlay::kChatH)
+                            };
+                            chatQuadLayer.pose = isChatRepos ? m_reposLivePose : ComputeChatPose(cfgCopy);
+                            chatQuadLayer.size = { cw, cw * (static_cast<float>(VRCockpitOverlay::kChatH) / static_cast<float>(VRCockpitOverlay::kChatW)) };
+                            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&chatQuadLayer);
+                        }
+                    }
+                }
+            }
+
+            if (inShootMania && !smUiCursorMode && cfgCopy.smEnableHitIndicator && m_viewSpace != XR_NULL_HANDLE && layerCount < 22 &&
+                EnsureSwapchain(m_smHitSwapchain, VRCockpitOverlay::kSmHitSize, VRCockpitOverlay::kSmHitSize, m_swapchainFormat)) {
+                uint32_t hImgIdx = 0;
+                XrSwapchainImageAcquireInfo acq{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+                if (XR_SUCCEEDED(m_xrAcquireSwapchainImage(m_smHitSwapchain.handle, &acq, &hImgIdx))) {
+                    XrSwapchainImageWaitInfo wt{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+                    wt.timeout = XR_INFINITE_DURATION;
+                    bool renderedHit = false;
+                    if (XR_SUCCEEDED(m_xrWaitSwapchainImage(m_smHitSwapchain.handle, &wt))) {
+                        renderedHit = VRCockpitOverlay::Get().RenderSmHitIndicatorToRTV(
+                            m_smHitSwapchain.rtvs[hImgIdx], VRCockpitOverlay::kSmHitSize, VRCockpitOverlay::kSmHitSize,
+                            IsSrgbFormat(m_swapchainFormat), smHud, GetTickCount64());
+                    }
+                    XrSwapchainImageReleaseInfo rel{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                    m_xrReleaseSwapchainImage(m_smHitSwapchain.handle, &rel);
+                    if (renderedHit) {
+                        smHitQuadLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                        smHitQuadLayer.space = m_viewSpace;
+                        smHitQuadLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                        smHitQuadLayer.subImage.swapchain = m_smHitSwapchain.handle;
+                        smHitQuadLayer.subImage.imageRect.offset = { 0, 0 };
+                        smHitQuadLayer.subImage.imageRect.extent = {
+                            static_cast<int32_t>(VRCockpitOverlay::kSmHitSize),
+                            static_cast<int32_t>(VRCockpitOverlay::kSmHitSize)
+                        };
+                        smHitQuadLayer.pose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -0.85f } };
+                        smHitQuadLayer.size = { 0.46f, 0.46f };
+                        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&smHitQuadLayer);
+                    }
+                }
+            }
+
             if (settingsOpen && m_settingsQuadValid &&
                 EnsureSwapchain(m_settingsSwapchain, VRSettingsUI::kWidth, VRSettingsUI::kHeight, m_swapchainFormat)) {
                 uint32_t sImgIdx = 0;
@@ -9820,7 +10730,7 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
                 }
             }
 
-            if (cfgCopy.showPerfStats && layerCount < 19) {
+            if (cfgCopy.showPerfStats && layerCount < 23) {
                 const bool ruPerf = IsRussianUiEffective(cfgCopy.uiLanguage);
                 if (BuildPerfMonitorQuadLayer(perfMetrics, ruPerf, perfQuadLayer)) {
                     layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&perfQuadLayer);
@@ -9830,14 +10740,14 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
             const bool hideCtrlForWheelHands = !inTabletop && showAirWheelOverlay &&
                 cfgCopy.airWheelShowHands && (reposMode != REPOS_MODE_WHEEL) && !settingsOpen;
             const bool hideCtrlShells = (showSmOrigHands && !(reposMode >= REPOS_MODE_SM_HUD_BASE && reposMode <= REPOS_MODE_SM_HUD_END)) || hideCtrlForWheelHands;
-            if (allowCtrlOverlay && layerCount < 20 && RenderControllerOverlayLayer(m_aerViews, ctrlProjLayer, ctrlProjViews, hideCtrlShells)) {
+            if (allowCtrlOverlay && layerCount < 24 && RenderControllerOverlayLayer(m_aerViews, ctrlProjLayer, ctrlProjViews, hideCtrlShells)) {
                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ctrlProjLayer);
             }
         }
 
         XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
         endInfo.displayTime = m_frameState.predictedDisplayTime;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        endInfo.environmentBlendMode = submitAlphaPt ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         endInfo.layerCount = layerCount;
         endInfo.layers = layers;
         SubmitEndFrame(endInfo);
@@ -9859,10 +10769,11 @@ void OpenXRManager::OnPresent(ID3D11Texture2D* gameBackBuffer, bool& outDisableV
     if (cfgCopy.desktopMirrorMode != VR_MIRROR_RAW) {
         RenderDesktopMirror(gameBackBuffer,
                             static_cast<VRDesktopMirrorMode>(cfgCopy.desktopMirrorMode),
-                            cfgCopy.desktopMirrorZoom);
+                            cfgCopy.desktopMirrorZoom,
+                            cfgCopy.desktopMirrorCrop16x9);
     }
 
-    if (settingsOpen) {
+    if (settingsOpen && !cfgCopy.hideMenuOnMirror) {
         VRSettingsUI::Get().RenderToBackBuffer(gameBackBuffer);
     }
 }

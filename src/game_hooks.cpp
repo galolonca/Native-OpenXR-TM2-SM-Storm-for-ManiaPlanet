@@ -113,6 +113,10 @@ constexpr size_t OFF_COLLECTOR_NAME_LEN           = 0x40;
 
 // Verified struct offsets
 constexpr size_t OFF_APP_ACTIVE_MENUS_COUNT = 0x180;
+constexpr size_t OFF_APP_NETWORK            = 0x250;
+constexpr size_t OFF_NET_CHAT_LINES_PTR     = 0x148;
+constexpr size_t OFF_NET_CHAT_LINES_CNT     = 0x150;
+constexpr size_t OFF_NET_CHAT_FMT_PTR       = 0x178;
 constexpr size_t OFF_APP_MENUS              = 0x368;
 constexpr size_t OFF_APP_ROOT_MAP           = 0x378;
 constexpr size_t OFF_APP_CURRENT_PLAYGROUND = 0x3F8;
@@ -493,6 +497,8 @@ struct SmCombatTracker {
     uint32_t  hitInflictedEventSeq = 0;
     uint64_t  lastElimMs = 0;
     uint32_t  elimEventSeq = 0;
+    bool      lastHitHasDir = false;
+    float     lastHitWorldDir[3] = { 0.0f, 0.0f, 0.0f };
 
     ShootManiaHudData cachedHud{};
 };
@@ -570,6 +576,38 @@ bool       g_tabletopCockpitOverride = false;
 float      g_tabletopSmoothTarget[3] = { 0.0f, 0.0f, 0.0f };
 bool       g_tabletopHasSmoothTarget = false;
 ULONGLONG  g_tabletopLastFrameMs = 0;
+
+// VR Photo Mode (Free 6DoF camera in Replays / Spectator)
+std::atomic<bool> g_photoModeActive{ false };
+std::mutex g_photoCamMutex;
+bool       g_photoCamSeeded = false;
+float      g_photoCamPos[3] = { 0.0f, 0.0f, 0.0f };
+float      g_photoCamYaw = 0.0f;
+
+// ShootMania enemy & local velocity cache for 3D damage direction indicator
+struct SmEnemySnap {
+    float pos[3];
+    float aimYaw;
+    float aimPitch;
+};
+std::mutex  g_smDirMutex;
+SmEnemySnap g_smEnemies[24] = {};
+int         g_smEnemyCount = 0;
+bool        g_smHasLocalVel = false;
+float       g_smLocalPrevPos[3] = {};
+float       g_smLocalVelXZ[2] = {};
+float       g_smLocalPrevVelXZ[2] = {};
+ULONGLONG   g_smLocalPosMs = 0;
+float       g_smLiveCamFwdW[3] = { 0.0f, 0.0f, 1.0f };
+float       g_smLiveCamLeftW[3] = { 1.0f, 0.0f, 0.0f };
+
+// Native ManiaPlanet Chat reader cache
+std::mutex     g_chatMutex;
+VRChatSnapshot g_chatCache{};
+uint64_t       g_chatLastPollMs = 0;
+uint64_t       g_chatLastHash = 0;
+std::atomic<uintptr_t> g_lastSeenMapPtrForSeq{ 0 };
+std::atomic<uint32_t>  g_mapChangeSeq{ 0 };
 
 std::atomic<float>    g_lastSceneNearZ{ 0.03f };
 std::atomic<float>    g_lastSceneFarZ{ 50000.0f };
@@ -3152,6 +3190,34 @@ bool SafeCharVisArrayContains(const void* mgr, const void* targetCharVis,
     }
 }
 
+int SafeSnapshotOtherCharVis(const void* cvListPtr, uint32_t cvListCnt, const void* localCharVis,
+                             SmEnemySnap* outEnemies, int maxOut) {
+    if (!cvListPtr || cvListCnt <= 1 || !outEnemies || maxOut <= 0) return 0;
+    int eCnt = 0;
+    void* const* arr = reinterpret_cast<void* const*>(cvListPtr);
+    __try {
+        for (uint32_t ei = 0; ei < cvListCnt && eCnt < maxOut; ++ei) {
+            void* ent = arr[ei];
+            if (!ent || ent == localCharVis || !IsCanonAddr(ent)) continue;
+            const char* eb = static_cast<const char*>(ent);
+            const float* ep = reinterpret_cast<const float*>(eb + OFF_CHARVIS_POS);
+            const float yaw = *reinterpret_cast<const float*>(eb + OFF_CHARVIS_AIM_YAW);
+            const float pitch = *reinterpret_cast<const float*>(eb + OFF_CHARVIS_AIM_PITCH);
+            if (!std::isfinite(ep[0]) || !std::isfinite(ep[1]) || !std::isfinite(ep[2]) ||
+                !std::isfinite(yaw) || !std::isfinite(pitch)) continue;
+            outEnemies[eCnt].pos[0] = ep[0];
+            outEnemies[eCnt].pos[1] = ep[1];
+            outEnemies[eCnt].pos[2] = ep[2];
+            outEnemies[eCnt].aimYaw = yaw;
+            outEnemies[eCnt].aimPitch = pitch;
+            ++eCnt;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return eCnt;
+}
+
 std::vector<CharVisSkelMap> g_smSkelMaps;
 
 int FindFirstMatchingId(const uint32_t* nameIds, uint32_t count, const uint32_t* cand, size_t candCnt) {
@@ -4481,7 +4547,7 @@ bool RefreshShootManiaHudAndEvents(ShootManiaHudData* outData) {
             }
         }
 
-        // Armor damage / Hit taken detection
+        // Armor damage / Hit taken detection + 3D attacker / knockback direction
         if ((cur.armor < g_smTracker.prevArmor && cur.armor >= 0) ||
             (cur.damageTaken > g_smTracker.prevDmgTaken)) {
             const int32_t dArmor = (cur.armor < g_smTracker.prevArmor) ? (g_smTracker.prevArmor - cur.armor) : 0;
@@ -4489,6 +4555,62 @@ bool RefreshShootManiaHudAndEvents(ShootManiaHudData* outData) {
             ++g_smTracker.hitTakenEventSeq;
             g_smTracker.lastHitTakenMs = nowMs;
             g_smTracker.lastDamageTakenDelta = (std::max)(dArmor, dDmg);
+
+            bool hasDir = false;
+            float bestDir[3] = { 0.0f, 0.0f, 0.0f };
+            float myPos[3] = {};
+            bool haveMyPos = false;
+            {
+                std::lock_guard<std::mutex> smL(g_smMutex);
+                if (g_smHasCharVis && g_smLastCharVisMs != 0 && (nowMs - g_smLastCharVisMs) < 500ULL) {
+                    myPos[0] = g_smLastCharPos[0];
+                    myPos[1] = g_smLastCharPos[1] + 1.1f;
+                    myPos[2] = g_smLastCharPos[2];
+                    haveMyPos = true;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> dl(g_smDirMutex);
+                if (haveMyPos && g_smEnemyCount > 0) {
+                    float bestScore = 0.84f;
+                    for (int ei = 0; ei < g_smEnemyCount; ++ei) {
+                        const SmEnemySnap& e = g_smEnemies[ei];
+                        const float dx = myPos[0] - e.pos[0];
+                        const float dy = myPos[1] - (e.pos[1] + 1.1f);
+                        const float dz = myPos[2] - e.pos[2];
+                        const float d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 < 1.0f || d2 > 260.0f * 260.0f) continue;
+                        const float invD = 1.0f / std::sqrt(d2);
+                        const float cp = std::cos(e.aimPitch);
+                        const float aimX = std::sin(e.aimYaw) * cp;
+                        const float aimY = std::sin(e.aimPitch);
+                        const float aimZ = std::cos(e.aimYaw) * cp;
+                        const float align = (dx * aimX + dy * aimY + dz * aimZ) * invD;
+                        if (align > bestScore) {
+                            bestScore = align;
+                            bestDir[0] = -dx * invD;
+                            bestDir[1] = -dy * invD;
+                            bestDir[2] = -dz * invD;
+                            hasDir = true;
+                        }
+                    }
+                }
+                if (!hasDir && g_smHasLocalVel) {
+                    const float dvx = g_smLocalVelXZ[0] - g_smLocalPrevVelXZ[0];
+                    const float dvz = g_smLocalVelXZ[1] - g_smLocalPrevVelXZ[1];
+                    const float dvLen = std::sqrt(dvx * dvx + dvz * dvz);
+                    if (dvLen > 1.8f) {
+                        bestDir[0] = -dvx / dvLen;
+                        bestDir[1] = 0.0f;
+                        bestDir[2] = -dvz / dvLen;
+                        hasDir = true;
+                    }
+                }
+            }
+            g_smTracker.lastHitHasDir = hasDir;
+            g_smTracker.lastHitWorldDir[0] = bestDir[0];
+            g_smTracker.lastHitWorldDir[1] = bestDir[1];
+            g_smTracker.lastHitWorldDir[2] = bestDir[2];
         }
 
         // Hit inflicted & Elimination detection
@@ -4507,6 +4629,7 @@ bool RefreshShootManiaHudAndEvents(ShootManiaHudData* outData) {
         }
     } else {
         g_smTracker.staminaDrainUntilMs = 0;
+        g_smTracker.lastHitHasDir = false;
     }
 
     cur.isUsingStamina       = cur.isSpawned && (nowMs < g_smTracker.staminaDrainUntilMs);
@@ -4520,6 +4643,19 @@ bool RefreshShootManiaHudAndEvents(ShootManiaHudData* outData) {
     cur.hitInflictedEventSeq = g_smTracker.hitInflictedEventSeq;
     cur.lastElimMs           = g_smTracker.lastElimMs;
     cur.elimEventSeq         = g_smTracker.elimEventSeq;
+    cur.lastHitHasDir        = g_smTracker.lastHitHasDir;
+    cur.lastHitWorldDir[0]   = g_smTracker.lastHitWorldDir[0];
+    cur.lastHitWorldDir[1]   = g_smTracker.lastHitWorldDir[1];
+    cur.lastHitWorldDir[2]   = g_smTracker.lastHitWorldDir[2];
+    {
+        std::lock_guard<std::mutex> dl(g_smDirMutex);
+        cur.camFwdW[0]  = g_smLiveCamFwdW[0];
+        cur.camFwdW[1]  = g_smLiveCamFwdW[1];
+        cur.camFwdW[2]  = g_smLiveCamFwdW[2];
+        cur.camLeftW[0] = g_smLiveCamLeftW[0];
+        cur.camLeftW[1] = g_smLiveCamLeftW[1];
+        cur.camLeftW[2] = g_smLiveCamLeftW[2];
+    }
 
     g_smTracker.prevPlayer       = smPlayer;
     g_smTracker.prevWeapon       = cur.curWeapon;
@@ -4643,7 +4779,30 @@ void __fastcall Hooked_CharVisPostCamVis(void* mgr, void* arg2, void* hiddenIds,
         const ULONGLONG nowMs = GetTickCount64();
         const bool cvFresh = g_smHasCharVis && localCharVis &&
                              g_smLastCharVisMs != 0 && (nowMs - g_smLastCharVisMs) < 500;
-        if (cvFresh && SafeCharVisArrayContains(mgr, localCharVis, nullptr, nullptr)) {
+        const void* cvListPtr = nullptr;
+        uint32_t cvListCnt = 0;
+        if (cvFresh && SafeCharVisArrayContains(mgr, localCharVis, &cvListPtr, &cvListCnt)) {
+            if (cvListPtr && cvListCnt > 1) {
+                SmEnemySnap tmpEnemies[24] = {};
+                const int eCnt = SafeSnapshotOtherCharVis(cvListPtr, cvListCnt, localCharVis, tmpEnemies, 24);
+                std::lock_guard<std::mutex> dl(g_smDirMutex);
+                std::memcpy(g_smEnemies, tmpEnemies, sizeof(SmEnemySnap) * size_t(eCnt));
+                g_smEnemyCount = eCnt;
+                if (g_smLocalPosMs != 0 && nowMs > g_smLocalPosMs && (nowMs - g_smLocalPosMs) < 250ULL) {
+                    const float dt = static_cast<float>(nowMs - g_smLocalPosMs) * 0.001f;
+                    g_smLocalPrevVelXZ[0] = g_smLocalVelXZ[0];
+                    g_smLocalPrevVelXZ[1] = g_smLocalVelXZ[1];
+                    g_smLocalVelXZ[0] = (g_smLastCharPos[0] - g_smLocalPrevPos[0]) / dt;
+                    g_smLocalVelXZ[1] = (g_smLastCharPos[2] - g_smLocalPrevPos[2]) / dt;
+                    g_smHasLocalVel = true;
+                } else if (g_smLocalPosMs == 0 || (nowMs - g_smLocalPosMs) >= 250ULL) {
+                    g_smHasLocalVel = false;
+                }
+                g_smLocalPrevPos[0] = g_smLastCharPos[0];
+                g_smLocalPrevPos[1] = g_smLastCharPos[1];
+                g_smLocalPrevPos[2] = g_smLastCharPos[2];
+                g_smLocalPosMs = nowMs;
+            }
             if (!cfgCopy.smShowOriginalBody) {
                 RestoreSavedCharVisPoseLocked(localCharVis);
             } else {
@@ -5173,6 +5332,11 @@ void UpdateTabletopReplayStateFromApp(void* app, bool inRace, bool hasActiveMenu
 
     g_cachedIsSpectatorOrReplay.store(isSpecOrReplay, std::memory_order_relaxed);
     g_cachedTabletopActive.store(enableTabletop && isSpecOrReplay && !cockpitOverride, std::memory_order_relaxed);
+    if (!isSpecOrReplay && g_photoModeActive.load(std::memory_order_relaxed)) {
+        g_photoModeActive.store(false, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> pl(g_photoCamMutex);
+        g_photoCamSeeded = false;
+    }
 }
 
 void UpdateEditorStateFromApp(void* app) {
@@ -5935,7 +6099,8 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
         return;
     }
 
-    const bool inTabletop = !inSm && cfg.enableTabletopReplay && GameHooks::IsTabletopDioramaActive();
+    const bool inPhoto = !inSm && g_photoModeActive.load(std::memory_order_relaxed) && GameHooks::IsSpectatorOrReplay();
+    const bool inTabletop = !inSm && !inPhoto && cfg.enableTabletopReplay && GameHooks::IsTabletopDioramaActive();
     float effScale = inEditor
         ? (cfg.worldScale * (editorKind == EDITOR_MAP ? cfg.editorMapWorldScale : 1.0f))
         : cfg.worldScale;
@@ -6059,7 +6224,31 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
     Vec3 anchorDir  = carDir;
     Vec3 seatPos    = carPos;
 
-    if (inTabletop) {
+    if (inPhoto) {
+        const Vec3 worldUp{ 0.0f, 1.0f, 0.0f };
+        float px = origLoc.tx, py = origLoc.ty, pz = origLoc.tz;
+        float pyaw = 0.0f;
+        {
+            std::lock_guard<std::mutex> pl(g_photoCamMutex);
+            if (!g_photoCamSeeded) {
+                g_photoCamPos[0] = origLoc.tx;
+                g_photoCamPos[1] = origLoc.ty;
+                g_photoCamPos[2] = origLoc.tz;
+                g_photoCamYaw = std::atan2(origLoc.xz, origLoc.zz);
+                g_photoCamSeeded = true;
+            }
+            px = g_photoCamPos[0];
+            py = g_photoCamPos[1];
+            pz = g_photoCamPos[2];
+            pyaw = g_photoCamYaw;
+        }
+        const float cy = std::cos(pyaw);
+        const float sy = std::sin(pyaw);
+        anchorDir  = { sy, 0.0f, cy };
+        anchorLeft = { cy, 0.0f, -sy };
+        anchorUp   = worldUp;
+        seatPos    = { px, py, pz };
+    } else if (inTabletop) {
         const Vec3 worldUp{ 0.0f, 1.0f, 0.0f };
         Vec3 flatBaseDir = Normalize({ carDir.x, 0.0f, carDir.z }, { 0.0f, 0.0f, 1.0f });
         Vec3 flatBaseLeft = Normalize(Cross(worldUp, flatBaseDir), { 1.0f, 0.0f, 0.0f });
@@ -6137,8 +6326,12 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
             Vec3 flatDir{ carDir.x, 0.0f, carDir.z };
             float flatLen = std::sqrt(LenSq(flatDir));
             if (flatLen > 0.1f && carUp.y > 0.05f) {
-                float upFactor = std::clamp((carUp.y - 0.05f) / 0.45f, 0.0f, 1.0f);
-                float dirFactor = std::clamp((flatLen - 0.1f) / 0.3f, 0.0f, 1.0f);
+                float upFactor = cfg.adaptiveHorizon
+                    ? std::pow(std::clamp((carUp.y - 0.15f) / 0.55f, 0.0f, 1.0f), 2.0f)
+                    : std::clamp((carUp.y - 0.05f) / 0.45f, 0.0f, 1.0f);
+                float dirFactor = cfg.adaptiveHorizon
+                    ? std::pow(std::clamp((flatLen - 0.15f) / 0.45f, 0.0f, 1.0f), 2.0f)
+                    : std::clamp((flatLen - 0.1f) / 0.3f, 0.0f, 1.0f);
                 float effLock = cfg.horizonLock * dirFactor * upFactor;
 
                 Vec3 horizDir{ flatDir.x / flatLen, 0.0f, flatDir.z / flatLen };
@@ -6241,6 +6434,15 @@ void __fastcall Hooked_BeginCamRender(void* vp, void* cam, void* backup) {
         g_lastEdCamLeft = anchorLeft;
         g_lastEdCamFwd  = anchorDir;
         g_hasEditorCamFrame = true;
+    }
+    if (inSm) {
+        std::lock_guard<std::mutex> dl(g_smDirMutex);
+        g_smLiveCamFwdW[0]  = worldDir.x;
+        g_smLiveCamFwdW[1]  = worldDir.y;
+        g_smLiveCamFwdW[2]  = worldDir.z;
+        g_smLiveCamLeftW[0] = worldLeft.x;
+        g_smLiveCamLeftW[1] = worldLeft.y;
+        g_smLiveCamLeftW[2] = worldLeft.z;
     }
 
     GmIso4 vrLoc{};
@@ -7930,6 +8132,192 @@ void ApplyTabletopCameraDelta(const TabletopCameraDelta& delta) {
         VRConfig& cfg = GetVRConfig();
         cfg.tabletopReplayScale = std::clamp(cfg.tabletopReplayScale * delta.scaleMul, 2.0f, 40.0f);
     }
+}
+
+bool IsPhotoModeActive() {
+    return g_photoModeActive.load(std::memory_order_relaxed) &&
+           g_cachedIsSpectatorOrReplay.load(std::memory_order_relaxed);
+}
+
+void SetPhotoModeActive(bool on) {
+    if (on && !g_cachedIsSpectatorOrReplay.load(std::memory_order_relaxed)) {
+        g_photoModeActive.store(false, std::memory_order_relaxed);
+        return;
+    }
+    std::lock_guard<std::mutex> pl(g_photoCamMutex);
+    if (on && !g_photoModeActive.load(std::memory_order_relaxed)) {
+        g_photoCamSeeded = false;
+    }
+    g_photoModeActive.store(on, std::memory_order_relaxed);
+    LOG("VR Photo Mode -> %s", on ? "ON (Free 6DoF)" : "OFF");
+}
+
+void TogglePhotoMode() {
+    SetPhotoModeActive(!IsPhotoModeActive());
+}
+
+void ResetPhotoCamToCurrent() {
+    std::lock_guard<std::mutex> pl(g_photoCamMutex);
+    g_photoCamSeeded = false;
+}
+
+void ApplyPhotoCamMove(float rightM, float upM, float fwdM, float deltaYawRad) {
+    std::lock_guard<std::mutex> pl(g_photoCamMutex);
+    if (!g_photoCamSeeded) return;
+    if (std::isfinite(deltaYawRad)) {
+        g_photoCamYaw = WrapAnglePi(g_photoCamYaw + deltaYawRad);
+    }
+    const float cy = std::cos(g_photoCamYaw);
+    const float sy = std::sin(g_photoCamYaw);
+    if (std::isfinite(rightM)) {
+        g_photoCamPos[0] += -cy * rightM;
+        g_photoCamPos[2] +=  sy * rightM;
+    }
+    if (std::isfinite(fwdM)) {
+        g_photoCamPos[0] += sy * fwdM;
+        g_photoCamPos[2] += cy * fwdM;
+    }
+    if (std::isfinite(upM)) {
+        g_photoCamPos[1] += upM;
+    }
+}
+
+static bool SafeReadChatFromApp(void* app, uintptr_t exeBase, uintptr_t exeSize, VRChatSnapshot& outSnap) {
+    outSnap = {};
+    if (!app || exeBase == 0 || exeSize == 0) return false;
+    const uintptr_t exeEnd = exeBase + exeSize;
+    __try {
+        void* net = *reinterpret_cast<void* const*>(static_cast<const char*>(app) + OFF_APP_NETWORK);
+        if (!HasExeVtable(net, exeBase, exeEnd)) return false;
+        const char* nb = static_cast<const char*>(net);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(nb + OFF_NET_CHAT_LINES_CNT);
+        if (cnt > 64u) return false;
+        if (cnt == 0u) {
+            outSnap.valid = true;
+            outSnap.lineCount = 0;
+            return true;
+        }
+        const MwStrView* rawLines = *reinterpret_cast<const MwStrView* const*>(nb + OFF_NET_CHAT_LINES_PTR);
+        const MwStrView* fmtLines = *reinterpret_cast<const MwStrView* const*>(nb + OFF_NET_CHAT_FMT_PTR);
+        const MwStrView* src = (IsCanonAddr(fmtLines)) ? fmtLines : (IsCanonAddr(rawLines) ? rawLines : nullptr);
+        if (!src) return false;
+
+        int outIdx = 0;
+        const uint32_t start = (cnt > static_cast<uint32_t>(VRChatSnapshot::kMaxLines))
+            ? (cnt - static_cast<uint32_t>(VRChatSnapshot::kMaxLines))
+            : 0u;
+        for (uint32_t i = start; i < cnt && outIdx < VRChatSnapshot::kMaxLines; ++i) {
+            const MwStrView& sv = src[i];
+            if (!IsCanonAddr(sv.ptr) || sv.len == 0u || sv.len > 512u) {
+                if (src == fmtLines && IsCanonAddr(rawLines)) {
+                    const MwStrView& rv = rawLines[i];
+                    if (IsCanonAddr(rv.ptr) && rv.len > 0u && rv.len <= 512u) {
+                        const size_t n = (rv.len < 255u) ? size_t(rv.len) : 255u;
+                        memcpy(outSnap.lines[outIdx], rv.ptr, n);
+                        outSnap.lines[outIdx][n] = '\0';
+                        ++outIdx;
+                    }
+                }
+                continue;
+            }
+            const size_t n = (sv.len < 255u) ? size_t(sv.len) : 255u;
+            memcpy(outSnap.lines[outIdx], sv.ptr, n);
+            outSnap.lines[outIdx][n] = '\0';
+            ++outIdx;
+        }
+        outSnap.lineCount = outIdx;
+        outSnap.valid = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outSnap = {};
+        return false;
+    }
+}
+
+bool GetChatSnapshot(VRChatSnapshot& outChat) {
+    const uint64_t nowMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_chatMutex);
+        if (g_chatLastPollMs != 0 && (nowMs - g_chatLastPollMs) < 100ULL) {
+            outChat = g_chatCache;
+            return g_chatCache.valid;
+        }
+    }
+    void* app = g_app.load(std::memory_order_relaxed);
+    const uintptr_t exeBase = g_exeBase.load(std::memory_order_relaxed);
+    const uintptr_t exeSize = g_exeSize.load(std::memory_order_relaxed);
+    VRChatSnapshot snap{};
+    const bool ok = SafeReadChatFromApp(app, exeBase, exeSize, snap);
+    std::lock_guard<std::mutex> lk(g_chatMutex);
+    g_chatLastPollMs = nowMs;
+    if (ok) {
+        uint64_t h = 1469598103934665603ULL;
+        h ^= static_cast<uint64_t>(snap.lineCount);
+        h *= 1099511628211ULL;
+        for (int i = 0; i < snap.lineCount; ++i) {
+            for (const char* p = snap.lines[i]; *p; ++p) {
+                h ^= static_cast<unsigned char>(*p);
+                h *= 1099511628211ULL;
+            }
+            h ^= 0xFFu;
+            h *= 1099511628211ULL;
+        }
+        if (h != g_chatLastHash) {
+            g_chatLastHash = h;
+            ++g_chatCache.seq;
+            g_chatCache.lastChangeMs = (snap.lineCount > 0) ? nowMs : 0;
+        }
+        g_chatCache.lineCount = snap.lineCount;
+        for (int i = 0; i < snap.lineCount; ++i) {
+            memcpy(g_chatCache.lines[i], snap.lines[i], 256);
+        }
+        g_chatCache.valid = true;
+    } else {
+        g_chatCache.valid = false;
+    }
+    outChat = g_chatCache;
+    return outChat.valid;
+}
+
+bool GetActiveEnvKey(char* outKey, size_t cap, uint32_t* outMapChangeSeq) {
+    if (!outKey || cap < 2) return false;
+    outKey[0] = '\0';
+    uintptr_t curMap = g_currentRootMapPtr.load(std::memory_order_relaxed);
+    if (curMap != 0) {
+        uintptr_t prev = g_lastSeenMapPtrForSeq.exchange(curMap, std::memory_order_relaxed);
+        if (curMap != prev && prev != 0) {
+            g_mapChangeSeq.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (outMapChangeSeq) {
+        *outMapChangeSeq = g_mapChangeSeq.load(std::memory_order_relaxed);
+    }
+    if (IsInShootMania()) {
+        snprintf(outKey, cap, "Storm");
+        return true;
+    }
+    char loadedTitle[128] = {};
+    char mapTitle[128] = {};
+    char vehicle[128] = {};
+    char coll[128] = {};
+    bool hasMap = false;
+    void* app = g_app.load(std::memory_order_relaxed);
+    if (app) {
+        SafeReadModeComponents(app, loadedTitle, sizeof(loadedTitle),
+                               mapTitle, sizeof(mapTitle), vehicle, sizeof(vehicle),
+                               coll, sizeof(coll), &hasMap);
+    }
+    const char* src = (coll[0] != '\0') ? coll : (mapTitle[0] != '\0' ? mapTitle : loadedTitle);
+    if (!src || src[0] == '\0') return false;
+    if (_stricmp(src, "Canyon") == 0 || strstr(src, "Canyon") != nullptr) { snprintf(outKey, cap, "Canyon"); return true; }
+    if (_stricmp(src, "Valley") == 0 || strstr(src, "Valley") != nullptr) { snprintf(outKey, cap, "Valley"); return true; }
+    if (_stricmp(src, "Lagoon") == 0 || strstr(src, "Lagoon") != nullptr) { snprintf(outKey, cap, "Lagoon"); return true; }
+    if (_stricmp(src, "Stadium") == 0 || strstr(src, "Stadium") != nullptr) { snprintf(outKey, cap, "Stadium"); return true; }
+    if (_stricmp(src, "Storm") == 0 || strstr(src, "SMStorm") != nullptr || strstr(src, "ShootMania") != nullptr) { snprintf(outKey, cap, "Storm"); return true; }
+    std::string san = SanitizeProfileKey(src);
+    if (san.empty()) return false;
+    snprintf(outKey, cap, "%s", san.c_str());
+    return true;
 }
 
 } // namespace GameHooks

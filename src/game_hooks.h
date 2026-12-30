@@ -219,6 +219,20 @@ struct ShootManiaHudData {
     uint32_t hitInflictedEventSeq = 0;
     uint64_t lastElimMs = 0;
     uint32_t elimEventSeq = 0;
+
+    bool     lastHitHasDir = false;
+    float    lastHitWorldDir[3] = { 0.0f, 0.0f, 0.0f };
+    float    camFwdW[3] = { 0.0f, 0.0f, 1.0f };
+    float    camLeftW[3] = { 1.0f, 0.0f, 0.0f };
+};
+
+struct VRChatSnapshot {
+    static constexpr int kMaxLines = 8;
+    char     lines[kMaxLines][256] = {};
+    int      lineCount = 0;
+    uint32_t seq = 0;
+    uint64_t lastChangeMs = 0;
+    bool     valid = false;
 };
 
 struct TabletopCameraDelta {
@@ -247,6 +261,13 @@ namespace GameHooks {
     bool IsTabletopDioramaActive();
     void ApplyTabletopCameraDelta(const TabletopCameraDelta& delta);
     void ResetTabletopReplayState();
+    bool IsPhotoModeActive();
+    void SetPhotoModeActive(bool on);
+    void TogglePhotoMode();
+    void ResetPhotoCamToCurrent();
+    void ApplyPhotoCamMove(float rightM, float upM, float fwdM, float deltaYawRad);
+    bool GetChatSnapshot(VRChatSnapshot& outChat);
+    bool GetActiveEnvKey(char* outKey, size_t cap, uint32_t* outMapChangeSeq = nullptr);
     EditorKind GetEditorKind();
     bool HasActiveMenus();
     bool GetActiveEditorClassName(char* outBuf, size_t bufSize);

@@ -2,6 +2,8 @@
 #include "vr_rtx.h"
 #include "log.h"
 
+#include <dxgi1_2.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,6 +18,7 @@
 
 #include "shaders/VS_RtxFull.h"
 #include "shaders/PS_SampleAvgColor.h"
+#include "shaders/PS_BlitAtlasTile.h"
 
 namespace {
 
@@ -157,6 +160,10 @@ struct InputLayoutInfo {
     UINT        nrmSlot = 0;
     UINT        nrmOffset = 0;
     DXGI_FORMAT nrmFmt = DXGI_FORMAT_UNKNOWN;
+    bool        hasUv = false;
+    UINT        uvSlot = 0;
+    UINT        uvOffset = 0;
+    DXGI_FORMAT uvFmt = DXGI_FORMAT_UNKNOWN;
     bool        hasBone = false;
     UINT        boneSlot = 0;
     UINT        boneOffset = 0;
@@ -236,6 +243,9 @@ struct MeshProto {
     bool                         isDynamic = false;
     bool                         albedoProbed = false;
     bool                         hasRealAlbedo = false;
+    bool                         hasValidUv = false;
+    bool                         hasAtlasTile = false;
+    uint32_t                     atlasTile = 0;
     bool                         canCutout = false;
     bool                         isCutout = false;
     bool                         multiStaticSameFrame = false;
@@ -262,6 +272,7 @@ struct PendingProtoReadback {
     ID3D11Buffer*   stIb = nullptr;
     ID3D11Buffer*   stVbPos = nullptr;
     ID3D11Buffer*   stVbNrm = nullptr;
+    ID3D11Buffer*   stVbUv = nullptr;
     ID3D11Buffer*   stVbBone = nullptr;
     UINT            ibBytes = 0;
     DXGI_FORMAT     ibFmt = DXGI_FORMAT_R16_UINT;
@@ -271,6 +282,8 @@ struct PendingProtoReadback {
     UINT            vbPosStride = 0;
     UINT            vbNrmBytes = 0;
     UINT            vbNrmStride = 0;
+    UINT            vbUvBytes = 0;
+    UINT            vbUvStride = 0;
     UINT            vbBoneBytes = 0;
     UINT            vbBoneStride = 0;
     InputLayoutInfo il;
@@ -431,16 +444,23 @@ struct SceneState {
     bool loggedFirstCar = false;
     bool loggedFirstEmitter = false;
 
-    // Async 1x1 albedo probe GPU resources
+    // Async 1x1 albedo probe + shared 2048x2048 diffuse texture atlas (32x32 tiles of 64x64)
     std::vector<QueuedAlbedoProbe> queuedAlbedos;
     ID3D11Device*             probeDev = nullptr;
     bool                      probeFailed = false;
     ID3D11VertexShader*       probeVs = nullptr;
     ID3D11PixelShader*        probePs = nullptr;
+    ID3D11PixelShader*        atlasPs = nullptr;
     ID3D11SamplerState*       probeSamp = nullptr;
+    ID3D11SamplerState*       atlasSampWrap = nullptr;
     ID3D11RasterizerState*    probeRs = nullptr;
     ID3D11DepthStencilState*  probeDss = nullptr;
     ID3D11BlendState*         probeBs = nullptr;
+    ID3D11Texture2D*          atlasTex = nullptr;
+    ID3D11RenderTargetView*   atlasRtv = nullptr;
+    uint64_t                  atlasDevEpoch = 0;
+    uint32_t                  nextAtlasTile = 0;
+    std::unordered_map<ID3D11Resource*, uint32_t> texToAtlasTile;
     AlbedoRingSlot            albedoRing[kAlbedoRingSize];
     uint32_t                  albedoCursor = 0;
 
@@ -455,6 +475,12 @@ struct SceneState {
             s.pending = false;
             s.ageFrames = 0;
         }
+        texToAtlasTile.clear();
+        nextAtlasTile = 0;
+        SafeRelease(atlasRtv);
+        SafeRelease(atlasTex);
+        SafeRelease(atlasSampWrap);
+        SafeRelease(atlasPs);
         SafeRelease(probeBs);
         SafeRelease(probeDss);
         SafeRelease(probeRs);
@@ -471,6 +497,7 @@ struct SceneState {
             SafeRelease(p.stIb);
             SafeRelease(p.stVbPos);
             SafeRelease(p.stVbNrm);
+            SafeRelease(p.stVbUv);
             SafeRelease(p.stVbBone);
         }
         pendingProtos.clear();
@@ -491,6 +518,8 @@ struct SceneState {
         staticInstances.clear();
         emitterDedup.clear();
         staticEmitters.clear();
+        texToAtlasTile.clear();
+        nextAtlasTile = 0;
         staticTriSum = 0;
         poolVertsUsed = 0;
         poolIndicesUsed = 0;
@@ -534,12 +563,34 @@ struct SceneState {
         bool ok = true;
         ok &= SUCCEEDED(dev->CreateVertexShader(g_VS_RtxFull, sizeof(g_VS_RtxFull), nullptr, &probeVs));
         ok &= SUCCEEDED(dev->CreatePixelShader(g_PS_SampleAvgColor, sizeof(g_PS_SampleAvgColor), nullptr, &probePs));
+        ok &= SUCCEEDED(dev->CreatePixelShader(g_PS_BlitAtlasTile, sizeof(g_PS_BlitAtlasTile), nullptr, &atlasPs));
 
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         ok &= SUCCEEDED(dev->CreateSamplerState(&sd, &probeSamp));
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        ok &= SUCCEEDED(dev->CreateSamplerState(&sd, &atlasSampWrap));
+
+        // Shared 2048x2048 diffuse texture atlas (32x32 = 1024 tiles of 64x64)
+        D3D11_TEXTURE2D_DESC atd{};
+        atd.Width = 2048;
+        atd.Height = 2048;
+        atd.MipLevels = 1;
+        atd.ArraySize = 1;
+        atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        atd.SampleDesc.Count = 1;
+        atd.Usage = D3D11_USAGE_DEFAULT;
+        atd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        atd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        if (SUCCEEDED(dev->CreateTexture2D(&atd, nullptr, &atlasTex)) && atlasTex) {
+            if (SUCCEEDED(dev->CreateRenderTargetView(atlasTex, nullptr, &atlasRtv)) && atlasRtv) {
+                ++atlasDevEpoch;
+            } else {
+                SafeRelease(atlasTex);
+            }
+        }
 
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -727,6 +778,48 @@ bool DecodeFloat3(const uint8_t* p, DXGI_FORMAT fmt, uint32_t avail, float out[3
                 out[0] = (std::max)(-1.0f, float(s[0]) / 32767.0f);
                 out[1] = (std::max)(-1.0f, float(s[1]) / 32767.0f);
                 out[2] = (std::max)(-1.0f, float(s[2]) / 32767.0f);
+                return true;
+            }
+        default:
+            return false;
+    }
+}
+
+bool DecodeFloat2(const uint8_t* p, DXGI_FORMAT fmt, uint32_t avail, float out[2]) {
+    if (!p) return false;
+    switch (fmt) {
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            if (avail < 8u) return false;
+            std::memcpy(out, p, 8u);
+            return std::isfinite(out[0]) && std::isfinite(out[1]);
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            if (avail < 4u) return false;
+            {
+                uint16_t h[2];
+                std::memcpy(h, p, 4u);
+                out[0] = HalfToFloat(h[0]);
+                out[1] = HalfToFloat(h[1]);
+                return std::isfinite(out[0]) && std::isfinite(out[1]);
+            }
+        case DXGI_FORMAT_R16G16_UNORM:
+            if (avail < 4u) return false;
+            {
+                uint16_t u[2];
+                std::memcpy(u, p, 4u);
+                out[0] = float(u[0]) / 65535.0f;
+                out[1] = float(u[1]) / 65535.0f;
+                return true;
+            }
+        case DXGI_FORMAT_R16G16_SNORM:
+            if (avail < 4u) return false;
+            {
+                int16_t s[2];
+                std::memcpy(s, p, 4u);
+                out[0] = (std::max)(-1.0f, float(s[0]) / 32767.0f);
+                out[1] = (std::max)(-1.0f, float(s[1]) / 32767.0f);
                 return true;
             }
         default:
@@ -1000,7 +1093,8 @@ void RegisterStaticEmitter(SceneState& st, ID3D11DeviceContext* ctx, uint32_t pr
 
 void FinalizeProtoFromReadback(SceneState& st, const PendingProtoReadback& prb,
                                const uint8_t* ibData, const uint8_t* vbPosData,
-                               const uint8_t* vbNrmData, const uint8_t* vbBoneData) {
+                               const uint8_t* vbNrmData, const uint8_t* vbUvData,
+                               const uint8_t* vbBoneData) {
     if (prb.protoId >= st.protos.size()) return;
     MeshProto& proto = st.protos[prb.protoId];
     proto.isDynamic = proto.isDynamic || prb.isSkinned || prb.isDynamic;
@@ -1057,7 +1151,9 @@ void FinalizeProtoFromReadback(SceneState& st, const PendingProtoReadback& prb,
 
     float bmin[3] = {  1e30f,  1e30f,  1e30f };
     float bmax[3] = { -1e30f, -1e30f, -1e30f };
+    float uMin = 1e30f, uMax = -1e30f, vMin = 1e30f, vMax = -1e30f;
     bool haveAnyNrm = false;
+    bool haveAnyUv = false;
 
     for (uint32_t i = 0; i < vCount; ++i) {
         const uint64_t origV = static_cast<uint64_t>(minV + i);
@@ -1073,11 +1169,27 @@ void FinalizeProtoFromReadback(SceneState& st, const PendingProtoReadback& prb,
         proto.verts[i].pos[0] = p[0];
         proto.verts[i].pos[1] = p[1];
         proto.verts[i].pos[2] = p[2];
-        proto.verts[i].pad0 = 0.0f;
+        proto.verts[i].u = 0.0f;
         proto.verts[i].nrm[0] = 0.0f;
         proto.verts[i].nrm[1] = 0.0f;
         proto.verts[i].nrm[2] = 0.0f;
-        proto.verts[i].pad1 = 0.0f;
+        proto.verts[i].v = 0.0f;
+
+        if (prb.il.hasUv && vbUvData && prb.vbUvStride > 0) {
+            const uint64_t uOff = origV * prb.vbUvStride + prb.il.uvOffset;
+            float uv[2] = {};
+            if (uOff < prb.vbUvBytes &&
+                DecodeFloat2(vbUvData + uOff, prb.il.uvFmt, prb.vbUvBytes - UINT(uOff), uv) &&
+                std::fabs(uv[0]) < 256.0f && std::fabs(uv[1]) < 256.0f) {
+                proto.verts[i].u = uv[0];
+                proto.verts[i].v = uv[1];
+                if (uv[0] < uMin) uMin = uv[0];
+                if (uv[0] > uMax) uMax = uv[0];
+                if (uv[1] < vMin) vMin = uv[1];
+                if (uv[1] > vMax) vMax = uv[1];
+                haveAnyUv = true;
+            }
+        }
 
         for (int c = 0; c < 3; ++c) {
             if (p[c] < bmin[c]) bmin[c] = p[c];
@@ -1124,6 +1236,7 @@ void FinalizeProtoFromReadback(SceneState& st, const PendingProtoReadback& prb,
     proto.localCenter[1] = 0.5f * (bmin[1] + bmax[1]);
     proto.localCenter[2] = 0.5f * (bmin[2] + bmax[2]);
     proto.localRadius = 0.5f * diag;
+    proto.hasValidUv = haveAnyUv && ((uMax - uMin) > 1e-4f || (vMax - vMin) > 1e-4f);
 
     for (uint32_t i = 0; i < triIdxCnt; ++i) {
         proto.indices[i] = static_cast<uint32_t>(rawIdx[i] - minV);
@@ -1339,6 +1452,41 @@ void RunQueuedAlbedoProbes(SceneState& st, ID3D11Device* dev, ID3D11DeviceContex
 
     for (auto& qa : st.queuedAlbedos) {
         if (!qa.srv) continue;
+        // Blit diffuse texture into a 64x64 tile of the shared 2048x2048 atlas (zero CPU stall!)
+        if (!qa.isEmissive && qa.protoId < st.protos.size() && st.atlasRtv && st.atlasPs && st.atlasSampWrap) {
+            ID3D11Resource* texRes = nullptr;
+            qa.srv->GetResource(&texRes);
+            if (texRes) {
+                uint32_t tileId = UINT32_MAX;
+                auto ait = st.texToAtlasTile.find(texRes);
+                if (ait != st.texToAtlasTile.end()) {
+                    tileId = ait->second;
+                } else if (st.nextAtlasTile < 1024u) {
+                    tileId = st.nextAtlasTile++;
+                    st.texToAtlasTile[texRes] = tileId;
+                    const float tx = static_cast<float>((tileId & 31u) * 64u);
+                    const float ty = static_cast<float>((tileId >> 5u) * 64u);
+                    D3D11_VIEWPORT vpTile{ tx, ty, 64.0f, 64.0f, 0.0f, 1.0f };
+                    ctx->RSSetViewports(1, &vpTile);
+                    ctx->OMSetRenderTargets(1, &st.atlasRtv, nullptr);
+                    ctx->PSSetShader(st.atlasPs, nullptr, 0);
+                    ctx->PSSetSamplers(0, 1, &st.atlasSampWrap);
+                    ctx->PSSetShaderResources(0, 1, &qa.srv);
+                    ctx->Draw(3, 0);
+                    // Restore 2x1 probe state for the average/alpha pass right below
+                    ctx->RSSetViewports(1, &vp1);
+                    ctx->PSSetShader(st.probePs, nullptr, 0);
+                    ctx->PSSetSamplers(0, 1, &st.probeSamp);
+                }
+                texRes->Release();
+                if (tileId < 1024u) {
+                    st.protos[qa.protoId].atlasTile = tileId;
+                    st.protos[qa.protoId].hasAtlasTile = true;
+                    st.albedoDirty = true;
+                    g_albedoDirtyAtomic.store(true, std::memory_order_release);
+                }
+            }
+        }
         // Find free slot in ring
         AlbedoRingSlot* slot = nullptr;
         for (uint32_t k = 0; k < kAlbedoRingSize; ++k) {
@@ -1420,6 +1568,11 @@ void OnCreateInputLayout(ID3D11InputLayout* il, const D3D11_INPUT_ELEMENT_DESC* 
             info.nrmSlot = e.InputSlot;
             info.nrmOffset = off;
             info.nrmFmt = e.Format;
+        } else if (_stricmp(e.SemanticName, "TEXCOORD") == 0 && e.SemanticIndex == 0) {
+            info.hasUv = (byteSz >= 4u);
+            info.uvSlot = e.InputSlot;
+            info.uvOffset = off;
+            info.uvFmt = e.Format;
         } else if (_stricmp(e.SemanticName, "BLENDINDICES") == 0 && e.SemanticIndex == 0) {
             info.hasBone = (byteSz >= 1u);
             info.boneSlot = e.InputSlot;
@@ -1968,6 +2121,22 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                     SafeRelease(vbNrm);
                 }
 
+                ID3D11Buffer* stVbUv = nullptr;
+                UINT vbUvStride = 0, copyVbUvBytes = 0;
+                if (stVbPos && il.hasUv && il.uvSlot != il.posSlot && il.uvSlot != il.nrmSlot) {
+                    ID3D11Buffer* vbUv = nullptr;
+                    UINT vbUvOff = 0;
+                    ctx->IAGetVertexBuffers(il.uvSlot, 1, &vbUv, &vbUvStride, &vbUvOff);
+                    if (vbUv && vbUvStride > 0) {
+                        const BufMeta um = QueryBufMetaFresh(vbUv);
+                        if (um.isBuffer && vbUvOff < um.byteWidth) {
+                            copyVbUvBytes = (std::min)(um.byteWidth - vbUvOff, 4u * 1024u * 1024u);
+                            stVbUv = CreateStagingSlice(dev, ctx, vbUv, vbUvOff, copyVbUvBytes);
+                        }
+                    }
+                    SafeRelease(vbUv);
+                }
+
                 ID3D11Buffer* stVbBone = nullptr;
                 UINT vbBoneStride = 0, copyVbBoneBytes = 0;
                 if (stVbPos && vs.isSkinned && il.hasBone && il.boneSlot != il.posSlot) {
@@ -1998,6 +2167,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                     prb.stIb = stIb;
                     prb.stVbPos = stVbPos;
                     prb.stVbNrm = stVbNrm;
+                    prb.stVbUv = stVbUv;
                     prb.stVbBone = stVbBone;
                     prb.ibBytes = UINT(ibSliceBytes);
                     prb.ibFmt = ibFmt;
@@ -2007,6 +2177,8 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                     prb.vbPosStride = vbPosStride;
                     prb.vbNrmBytes = copyVbNrmBytes;
                     prb.vbNrmStride = vbNrmStride;
+                    prb.vbUvBytes = copyVbUvBytes;
+                    prb.vbUvStride = vbUvStride;
                     prb.vbBoneBytes = copyVbBoneBytes;
                     prb.vbBoneStride = vbBoneStride;
                     prb.il = il;
@@ -2018,6 +2190,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                     SafeRelease(stIb);
                     SafeRelease(stVbPos);
                     SafeRelease(stVbNrm);
+                    SafeRelease(stVbUv);
                     SafeRelease(stVbBone);
                     SafeRelease(vbPos);
                     SafeRelease(ib);
@@ -2106,7 +2279,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                 dv.pos[0] = m[0] * sv.pos[0] + m[1] * sv.pos[1] + m[2] * sv.pos[2] + m[3];
                 dv.pos[1] = m[4] * sv.pos[0] + m[5] * sv.pos[1] + m[6] * sv.pos[2] + m[7];
                 dv.pos[2] = m[8] * sv.pos[0] + m[9] * sv.pos[1] + m[10] * sv.pos[2] + m[11];
-                dv.pad0 = 0.0f;
+                dv.u = sv.u;
                 float nx = m[0] * sv.nrm[0] + m[1] * sv.nrm[1] + m[2] * sv.nrm[2];
                 float ny = m[4] * sv.nrm[0] + m[5] * sv.nrm[1] + m[6] * sv.nrm[2];
                 float nz = m[8] * sv.nrm[0] + m[9] * sv.nrm[1] + m[10] * sv.nrm[2];
@@ -2119,7 +2292,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                         nx = 0.0f; ny = 1.0f; nz = 0.0f;
                     }
                 }
-                dv.nrm[0] = nx; dv.nrm[1] = ny; dv.nrm[2] = nz; dv.pad1 = 0.0f;
+                dv.nrm[0] = nx; dv.nrm[1] = ny; dv.nrm[2] = nz; dv.v = sv.v;
             }
             if (!st.loggedFirstCar) {
                 st.loggedFirstCar = true;
@@ -2136,7 +2309,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                 dv.pos[0] = m[0] * sv.pos[0] + m[1] * sv.pos[1] + m[2] * sv.pos[2] + m[3];
                 dv.pos[1] = m[4] * sv.pos[0] + m[5] * sv.pos[1] + m[6] * sv.pos[2] + m[7];
                 dv.pos[2] = m[8] * sv.pos[0] + m[9] * sv.pos[1] + m[10] * sv.pos[2] + m[11];
-                dv.pad0 = 0.0f;
+                dv.u = sv.u;
                 float nx = m[0] * sv.nrm[0] + m[1] * sv.nrm[1] + m[2] * sv.nrm[2];
                 float ny = m[4] * sv.nrm[0] + m[5] * sv.nrm[1] + m[6] * sv.nrm[2];
                 float nz = m[8] * sv.nrm[0] + m[9] * sv.nrm[1] + m[10] * sv.nrm[2];
@@ -2149,7 +2322,7 @@ void OnDrawIndexed(ID3D11DeviceContext* ctx, UINT indexCount, UINT instanceCount
                         nx = 0.0f; ny = 1.0f; nz = 0.0f;
                     }
                 }
-                dv.nrm[0] = nx; dv.nrm[1] = ny; dv.nrm[2] = nz; dv.pad1 = 0.0f;
+                dv.nrm[0] = nx; dv.nrm[1] = ny; dv.nrm[2] = nz; dv.v = sv.v;
             }
         }
         const size_t iStart = st.dynIndices.size();
@@ -2252,14 +2425,14 @@ void TickFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, uintptr_t rootMapPtr
     // 3. Poll pending prototype VB/IB staging readbacks (DO_NOT_WAIT -> zero stall)
     for (size_t i = 0; i < st.pendingProtos.size(); ) {
         auto& prb = st.pendingProtos[i];
-        D3D11_MAPPED_SUBRESOURCE mIb{}, mVbPos{}, mVbNrm{}, mVbBone{};
-        bool mappedIb = false, mappedPos = false, mappedNrm = false, mappedBone = false;
+        D3D11_MAPPED_SUBRESOURCE mIb{}, mVbPos{}, mVbNrm{}, mVbUv{}, mVbBone{};
+        bool mappedIb = false, mappedPos = false, mappedNrm = false, mappedUv = false, mappedBone = false;
 
         HRESULT hr = ctx->Map(prb.stIb, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mIb);
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
             if (++prb.ageFrames > 30u) {
                 if (prb.protoId < st.protos.size()) st.protos[prb.protoId].failed = true;
-                SafeRelease(prb.stIb); SafeRelease(prb.stVbPos); SafeRelease(prb.stVbNrm); SafeRelease(prb.stVbBone);
+                SafeRelease(prb.stIb); SafeRelease(prb.stVbPos); SafeRelease(prb.stVbNrm); SafeRelease(prb.stVbUv); SafeRelease(prb.stVbBone);
                 st.pendingProtos.erase(st.pendingProtos.begin() + i);
             } else { ++i; }
             continue;
@@ -2289,9 +2462,23 @@ void TickFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, uintptr_t rootMapPtr
             mappedNrm = SUCCEEDED(hr) && mVbNrm.pData;
         }
 
+        if (mappedPos && prb.stVbUv) {
+            hr = ctx->Map(prb.stVbUv, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mVbUv);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                if (mappedNrm) ctx->Unmap(prb.stVbNrm, 0u);
+                ctx->Unmap(prb.stVbPos, 0u);
+                ctx->Unmap(prb.stIb, 0u);
+                ++prb.ageFrames;
+                ++i;
+                continue;
+            }
+            mappedUv = SUCCEEDED(hr) && mVbUv.pData;
+        }
+
         if (mappedPos && prb.stVbBone) {
             hr = ctx->Map(prb.stVbBone, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mVbBone);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                if (mappedUv) ctx->Unmap(prb.stVbUv, 0u);
                 if (mappedNrm) ctx->Unmap(prb.stVbNrm, 0u);
                 ctx->Unmap(prb.stVbPos, 0u);
                 ctx->Unmap(prb.stIb, 0u);
@@ -2307,6 +2494,12 @@ void TickFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, uintptr_t rootMapPtr
                                               : (prb.il.hasNrm && prb.il.nrmSlot == prb.il.posSlot
                                                      ? static_cast<const uint8_t*>(mVbPos.pData)
                                                      : nullptr);
+            const uint8_t* uvPtr = mappedUv ? static_cast<const uint8_t*>(mVbUv.pData)
+                                            : (prb.il.hasUv && prb.il.uvSlot == prb.il.posSlot
+                                                   ? static_cast<const uint8_t*>(mVbPos.pData)
+                                                   : (prb.il.hasUv && prb.il.uvSlot == prb.il.nrmSlot && mappedNrm
+                                                          ? static_cast<const uint8_t*>(mVbNrm.pData)
+                                                          : nullptr));
             const uint8_t* bonePtr = mappedBone ? static_cast<const uint8_t*>(mVbBone.pData)
                                                 : (prb.il.hasBone && prb.il.boneSlot == prb.il.posSlot
                                                        ? static_cast<const uint8_t*>(mVbPos.pData)
@@ -2316,6 +2509,15 @@ void TickFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, uintptr_t rootMapPtr
                 eff.vbNrmBytes = prb.vbPosBytes;
                 eff.vbNrmStride = prb.vbPosStride;
             }
+            if (!prb.stVbUv && prb.il.hasUv) {
+                if (prb.il.uvSlot == prb.il.posSlot) {
+                    eff.vbUvBytes = prb.vbPosBytes;
+                    eff.vbUvStride = prb.vbPosStride;
+                } else if (prb.il.uvSlot == prb.il.nrmSlot && mappedNrm) {
+                    eff.vbUvBytes = prb.vbNrmBytes;
+                    eff.vbUvStride = prb.vbNrmStride;
+                }
+            }
             if (!prb.stVbBone && prb.il.hasBone && prb.il.boneSlot == prb.il.posSlot) {
                 eff.vbBoneBytes = prb.vbPosBytes;
                 eff.vbBoneStride = prb.vbPosStride;
@@ -2323,18 +2525,20 @@ void TickFrame(ID3D11Device* dev, ID3D11DeviceContext* ctx, uintptr_t rootMapPtr
             FinalizeProtoFromReadback(st, eff,
                                       static_cast<const uint8_t*>(mIb.pData),
                                       static_cast<const uint8_t*>(mVbPos.pData),
-                                      nrmPtr, bonePtr);
+                                      nrmPtr, uvPtr, bonePtr);
         } else if (prb.protoId < st.protos.size()) {
             st.protos[prb.protoId].failed = true;
         }
 
         if (mappedBone) ctx->Unmap(prb.stVbBone, 0u);
+        if (mappedUv)   ctx->Unmap(prb.stVbUv, 0u);
         if (mappedNrm)  ctx->Unmap(prb.stVbNrm, 0u);
         if (mappedPos)  ctx->Unmap(prb.stVbPos, 0u);
         if (mappedIb)   ctx->Unmap(prb.stIb, 0u);
         SafeRelease(prb.stIb);
         SafeRelease(prb.stVbPos);
         SafeRelease(prb.stVbNrm);
+        SafeRelease(prb.stVbUv);
         SafeRelease(prb.stVbBone);
         st.pendingProtos.erase(st.pendingProtos.begin() + i);
     }
@@ -2384,8 +2588,32 @@ VRRtxSceneStats GetStats() {
         if (em.active) ++activeEm;
     }
     out.staticEmitterCount = activeEm;
+    out.atlasTileCount = st.nextAtlasTile;
     out.resetEpoch = st.resetEpoch;
     return out;
+}
+
+bool CreateDiffuseAtlasSharedHandle(HANDLE& outHandle, uint64_t& outDevEpoch) {
+    outHandle = nullptr;
+    outDevEpoch = 0;
+    SceneState& st = GetState();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    if (!st.atlasTex) return false;
+    IDXGIResource1* dxgiRes = nullptr;
+    if (FAILED(st.atlasTex->QueryInterface(IID_PPV_ARGS(&dxgiRes))) || !dxgiRes) return false;
+    HANDLE h = nullptr;
+    const HRESULT hr = dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h);
+    dxgiRes->Release();
+    if (FAILED(hr) || !h) return false;
+    outHandle = h;
+    outDevEpoch = st.atlasDevEpoch;
+    return true;
+}
+
+uint64_t GetDiffuseAtlasDevEpoch() {
+    SceneState& st = GetState();
+    std::lock_guard<std::mutex> lk(st.mutex);
+    return st.atlasTex ? st.atlasDevEpoch : 0;
 }
 
 bool ConsumeAlbedoDirty() {
@@ -2413,7 +2641,9 @@ bool CopyNewPrototypesForDxr(const uint8_t* alreadyUploaded, uint32_t maxProtos,
 
         VRRtxProtoUploadItem item{};
         item.protoId = pr.id;
-        item.flags = 1u | (pr.hasRealAlbedo ? 4u : 0u) | (pr.isCutout ? 8u : 0u);
+        item.flags = 1u | (pr.hasRealAlbedo ? 4u : 0u) | (pr.isCutout ? 8u : 0u) |
+                     ((pr.hasAtlasTile && pr.hasValidUv) ? 16u : 0u);
+        item.atlasTile = pr.atlasTile;
         std::memcpy(item.baseAlbedo, pr.baseAlbedo, sizeof(item.baseAlbedo));
         item.verts = pr.verts;
         item.indices = pr.indices;
@@ -2436,6 +2666,13 @@ void CopyAllProtoAlbedos(VRRtxWorldGeoDesc* outDescs, uint32_t maxProtos) {
             if (pr.hasRealAlbedo) outDescs[i].flags |= 4u;
             if (pr.isCutout) outDescs[i].flags |= 8u;
             else outDescs[i].flags &= ~8u;
+            if (pr.hasAtlasTile && pr.hasValidUv) {
+                outDescs[i].flags |= 16u;
+                outDescs[i].atlasTile = pr.atlasTile;
+            } else {
+                outDescs[i].flags &= ~16u;
+                outDescs[i].atlasTile = 0u;
+            }
         }
     }
 }

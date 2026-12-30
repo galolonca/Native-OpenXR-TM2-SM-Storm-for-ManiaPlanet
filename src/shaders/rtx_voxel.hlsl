@@ -1,13 +1,13 @@
 // Experimental [EXP] 3D Voxel Radiance Clipmap GI/Reflections + Shared SVGF Denoiser, À-Trous & Pure-PBR Composite
 // Strictly SM 5.0 (fxc.exe), ping-pong write-only UAVs so zero typed multi-component UAV load dependency.
 
+#include "rtx_common.hlsli"
+
 #define GRID_X 96
 #define GRID_Y 48
 #define GRID_Z 96
 static const float3 kGridDims = float3(GRID_X, GRID_Y, GRID_Z);
 static const float3 kHalfGrid = float3(GRID_X * 0.5, GRID_Y * 0.5, GRID_Z * 0.5);
-static const float kSkyZ = 50000.0;
-static const float kPi = 3.14159265;
 
 cbuffer RtxCB : register(b0)
 {
@@ -40,15 +40,17 @@ cbuffer RtxCB : register(b0)
     float4 g_rtxStyle2;      // x = wetAsphalt, y = specOcclusion, z = atmoGlow, w = stylePreset
     float4 g_proj2AndRefl;   // x = P22, y = P32, z = fullDepthNormalBits (bit0=depth, bit1=normal), w = reflectQuality
     float4 g_reflScreen;     // x = reflW, y = reflH, z = 1/reflW, w = 1/reflH
+    float4 g_eye0W2C0;
+    float4 g_eye0W2C1;
+    float4 g_eye0W2C2;
+    float4 g_eye0Proj;
+    float4 g_eye0Flags;      // x = eye0ReprojValid, y = skyEnv360Bound
 };
 
 SamplerState s_linearWrap  : register(s0);
 SamplerState s_linearClamp : register(s1);
 SamplerState s_pointClamp  : register(s2);
 
-float2 uvToNdc(float2 uv) { return float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); }
-float2 ndcToUV(float2 ndc) { return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5); }
-float luma3(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 float3 toReinhard(float3 c)   { c = max(c, 0.0); return c / (1.0 + luma3(c)); }
 float3 fromReinhard(float3 c) { c = max(c, 0.0); return c / max(1.0 - luma3(c), 0.06); }
 float3 camWorld() { return float3(g_viewToW0.w, g_viewToW1.w, g_viewToW2.w); }
@@ -75,12 +77,6 @@ float3 worldNormalFromView(float3 nView)
     return nw * rsqrt(max(dot(nw, nw), 1e-8));
 }
 
-float ign(float2 pixel, float frame)
-{
-    pixel += frame * 5.588238;
-    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
-}
-
 int3 toroidalAddr(int3 worldCell)
 {
     int3 d = int3(GRID_X, GRID_Y, GRID_Z);
@@ -89,27 +85,7 @@ int3 toroidalAddr(int3 worldCell)
 
 float3 evalSkyDome(float3 dir)
 {
-    float up = saturate(dir.y * 0.5 + 0.5);
-    float night = saturate(g_carUpAndNight.w);
-    float dayVis = lerp(1.0, 0.06, night) * lerp(0.18, 1.0, saturate(g_sunWorld.w));
-    float3 dayHoriz = g_skyColor.rgb * 0.85 * dayVis;
-    float3 dayZenith = (g_skyColor.rgb * 0.72 + float3(0.02, 0.04, 0.09)) * dayVis;
-    float3 horizon = lerp(float3(0.012, 0.016, 0.028), dayHoriz, 1.0 - night);
-    float3 zenith = lerp(float3(0.004, 0.007, 0.016), dayZenith, 1.0 - night);
-    float3 col = lerp(horizon, zenith, pow(up, 0.65));
-    if (g_sunWorld.w > 0.02 && night < 0.85)
-    {
-        float sd = saturate(dot(normalize(dir), normalize(g_sunWorld.xyz)));
-        col += g_sunColor.rgb * (pow(sd, 64.0) * 1.4 + pow(sd, 8.0) * 0.18) * g_sunWorld.w * (1.0 - night);
-    }
-    return col * max(g_skyColor.w * 0.45, 0.35);
-}
-
-void buildOrthonormalBasis(float3 n, out float3 t, out float3 b)
-{
-    float3 up = abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
-    t = normalize(cross(up, n));
-    b = cross(n, t);
+    return evalSkyDomeCommon(dir, g_skyColor.rgb, g_skyColor.w, g_sunWorld, g_sunColor.rgb, g_carUpAndNight.w);
 }
 
 // World-locked 2D value noise (strictly wPos.xz -> identical in L & R VR eyes, zero swimming)
@@ -144,48 +120,6 @@ float rtxFbm3(float2 p)
     return rtxNoise2(wp) * 0.50 +
            rtxNoise2(wp * 2.41 + float2(17.1, 31.7)) * 0.32 +
            rtxNoise2(wp * 5.63 + float2(43.2, 19.4)) * 0.18;
-}
-
-float3 evalLocalLightSpec(float3 n, float3 viewDir, float3 lDir, float roughness, float envRefl,
-                          float isCarPx, float clearcoat, float lightRad)
-{
-    float ndl = saturate(dot(n, lDir));
-    if (ndl <= 0.005) return 0.0;
-    float3 V = -viewDir;
-    float ndv = saturate(dot(n, V));
-    if (ndv <= 0.005) return 0.0;
-    float3 H = V + lDir;
-    float hLen2 = dot(H, H);
-    if (hLen2 < 1e-6) return 0.0;
-    H *= rsqrt(hLen2);
-    float ndh = saturate(dot(n, H));
-
-    // Area-light rough softening reduces pinpoint aliasing
-    float effR = clamp(roughness + saturate(lightRad * 0.04) * 0.14, 0.055, 0.96);
-    float a = max(effR * effR, 0.003);
-    float a2 = a * a;
-    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    float D = a2 / max(kPi * denom * denom, 1e-5);
-    float F0 = max(envRefl, 0.04);
-    float F = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, H)), 5.0);
-    float k = (effR + 1.0);
-    k = (k * k) * 0.125;
-    float gV = ndv / (ndv * (1.0 - k) + k);
-    float gL = ndl / (ndl * (1.0 - k) + k);
-    float spec = min(D * F * gV * gL * ndl, 6.0);
-
-    // Extra crisp automotive clearcoat lobe on glossy car paint
-    if (isCarPx > 0.5 && clearcoat > 0.01 && roughness < 0.42)
-    {
-        float paintMask = smoothstep(0.42, 0.16, roughness) * saturate(clearcoat);
-        float aC = 0.055 * 0.055;
-        float aC2 = aC * aC;
-        float dC = ndh * ndh * (aC2 - 1.0) + 1.0;
-        float Dcc = aC2 / max(kPi * dC * dC, 1e-5);
-        float Fcc = 0.04 + 0.92 * pow(1.0 - saturate(dot(V, H)), 5.0);
-        spec += min(Dcc * Fcc * ndl * 0.35, 4.5) * paintMask;
-    }
-    return spec.xxx;
 }
 
 float4 sampleFullND(Texture2D<float> tDepth, Texture2D<float4> tNormal, Texture2D<float4> tNdFallback, float2 uv, uint hasBits)
@@ -326,18 +260,14 @@ void decodeGameMaterialEx(float4 sp, bool hasSpec, float3 albedo, bool hasAlbedo
         if (flatRoad > 0.005)
         {
             float paintLineSuppress = hasAlbedo ? smoothstep(0.28, 0.52, luma3(albedo)) : 0.0;
-            if (roadSheen > 0.01)
-            {
-                float medN = rtxNoise2(wPos.xz * 0.34);
-                float sheenVar = saturate(0.35 + 0.65 * medN) * (1.0 - paintLineSuppress * 0.45) * flatRoad * saturate(roadSheen);
-                envRefl = max(envRefl, 0.055 * sheenVar);
-                roughness = min(roughness, lerp(0.76, 0.32, sheenVar));
-            }
+            float macroN = 0.0;
+            bool hasMacroN = false;
             if (wetAsphalt > 0.01)
             {
-                // Seamless warped 3-octave damp rain-film + softly feathered puddles (no hard sticker blobs)
+                // Seamless 2-octave damp rain-film + softly feathered puddles (no hard sticker blobs)
                 float wetScale = saturate(wetAsphalt);
-                float macroN = rtxFbm3(wPos.xz * 0.115);
+                macroN = rtxFbm2(wPos.xz * 0.115);
+                hasMacroN = true;
                 float fineBreak = rtxNoise2(wPos.xz * 0.65 + float2(7.3, 19.1));
                 float wetFilm = (0.38 + 0.62 * smoothstep(0.22, 0.78, macroN)) * flatRoad * wetScale;
                 float puddleRaw = macroN * 0.80 + fineBreak * 0.20;
@@ -348,12 +278,19 @@ void decodeGameMaterialEx(float4 sp, bool hasSpec, float3 albedo, bool hasAlbedo
                 envRefl = max(envRefl, max(wetFilm * 0.24, puddleMask * 0.56));
                 roughness = min(roughness, lerp(0.80, 0.075, max(puddleMask * 0.92, wetFilm * 0.62)));
             }
+            if (roadSheen > 0.01)
+            {
+                float medN = hasMacroN ? macroN : rtxNoise2(wPos.xz * 0.34);
+                float sheenVar = saturate(0.35 + 0.65 * medN) * (1.0 - paintLineSuppress * 0.45) * flatRoad * saturate(roadSheen);
+                envRefl = max(envRefl, 0.055 * sheenVar);
+                roughness = min(roughness, lerp(0.76, 0.32, sheenVar));
+            }
         }
     }
     if (isCar < 0.5 && isDirt > 0.10 && outIsGrass < 0.15 && wetAsphalt > 0.25 && wNrm.y > 0.85)
     {
         float dirtWet = saturate((wetAsphalt - 0.25) * 1.4) *
-                        smoothstep(0.45, 0.80, rtxFbm3(wPos.xz * 0.14)) *
+                        smoothstep(0.45, 0.80, rtxFbm2(wPos.xz * 0.14)) *
                         smoothstep(0.85, 0.96, wNrm.y) * isDirt * (1.0 - outIsGrass);
         if (dirtWet > 0.005)
         {
@@ -401,6 +338,7 @@ Texture2D<float4>   t_specFull      : register(t1);
 Texture2D<float4>   t_ndHalfDown    : register(t2);
 Texture2D<float4>   t_engLightsFull : register(t3);
 Texture2D<float4>   t_albedoFull    : register(t4);
+Texture2D<float4>   t_waterFogDown  : register(t5);
 RWTexture2D<float4> u_litHalf       : register(u0);
 RWTexture2D<float4> u_matHalf       : register(u1);
 RWTexture2D<float4> u_ndRtx         : register(u2);
@@ -473,6 +411,20 @@ void CS_RtxDownsampleLit(uint3 tid : SV_DispatchThreadID)
         }
         float envRefl, rough, specInt, isCar;
         decodeGameMaterial(sp, hasSpec, albedo, hasAlbedo, wPos, wNrm, envRefl, rough, specInt, isCar);
+        if ((flags & 64u) != 0u && isCar < 0.5)
+        {
+            float4 wFog = t_waterFogDown.SampleLevel(s_pointClamp, uv, 0);
+            if (all(isfinite(wFog)) && wFog.a > 0.015)
+            {
+                float wMask = smoothstep(0.015, 0.07, wFog.a);
+                float3 waterNrmW = computeWaterRippleNormal(wPos, g_mipParams.z);
+                float3 blendedN = normalize(lerp(wNrm, waterNrmW, wMask));
+                u_ndRtx[tid.xy] = float4(viewNormalFromWorld(blendedN, g_viewToW0.xyz, g_viewToW1.xyz, g_viewToW2.xyz), nd.w);
+                wNrm = blendedN;
+                envRefl = max(envRefl, 0.85 * wMask);
+                rough = min(rough, lerp(rough, 0.055, wMask));
+            }
+        }
         surfNrm = wNrm;
         surfIsCar = isCar;
         u_matHalf[tid.xy] = float4(envRefl, rough, specInt, isCar);
@@ -587,6 +539,15 @@ float4 PS_SampleAvgColor(VSOut i) : SV_Target
     float3 avg = lerp(sum * (1.0 / 16.0), cm, 0.5);
     peak = max(peak, luma3(cm));
     return float4(clamp(avg, 0.0, 4.0), clamp(peak, 0.0, 4.0));
+}
+
+// Blit diffuse texture into 64x64 atlas tile with 2px wrapped gutter (pixels 2..61 = [0..1])
+float4 PS_BlitAtlasTile(VSOut i) : SV_Target
+{
+    float2 wrapUv = (i.uv * 64.0 - 2.0) / 60.0;
+    float3 c = t_albedoProbe.SampleLevel(s_linearWrap, wrapUv, 1.5).rgb;
+    c = isfinite(c.x + c.y + c.z) ? clamp(c, 0.0, 1.5) : float3(0.42, 0.42, 0.42);
+    return float4(sqrt(saturate(c)), 1.0);
 }
 
 // =================================================================================
@@ -745,17 +706,12 @@ Texture2D<float4>            t_litHalfCT   : register(t4);
 Texture2D<float4>            t_matHalfCT   : register(t5);
 StructuredBuffer<WorldLight> t_worldLights : register(t6);
 Texture2D<float4>            t_skyEnv360   : register(t7);
+Texture2D<float4>            t_eye0NdVox   : register(t8);
+Texture2D<float4>            t_eye0GiVox   : register(t9);
+Texture2D<float4>            t_eye0VisVox  : register(t10);
 RWTexture2D<float4>          u_giOut       : register(u0);
 RWTexture2D<float4>          u_reflOut     : register(u1);
 RWTexture2D<float4>          u_headVisOut  : register(u2);
-
-float2 dirToEquirectUV(float3 d)
-{
-    d = d * rsqrt(max(dot(d, d), 1e-8));
-    float u = atan2(d.x, d.z) * (1.0 / (2.0 * kPi)) + 0.5;
-    float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) * (1.0 / kPi);
-    return float2(frac(u), clamp(v, 0.004, 0.996));
-}
 
 float3 evalEnvVoxel(float3 dir)
 {
@@ -841,10 +797,59 @@ void CS_VoxelConeTrace(uint3 tid : SV_DispatchThreadID)
     float3 tangent, bitangent;
     buildOrthonormalBasis(wNrm, tangent, bitangent);
 
+    // Stereo Eye 0 -> Eye 1 view-independent reprojection (skips ~88-92% of voxel GI/light/shadow cones on Eye 1!)
+    bool reprojOk = false;
+    float3 giRad = 0.0;
+    float aoVis = 1.0;
+    float sunVis = 1.0;
+    float headVis = 1.0;
+    float isDyn = 0.0;
+    float3 localSpecAcc = 0.0;
+    bool wantLocalSpec = (g_rtxStyle.z > 0.01);
+    float4 mat = t_matHalfCT.Load(int3(tid.xy, 0));
+    float envRefl = mat.r;
+    float roughness = clamp(mat.g, 0.03, 0.98);
+    float isCarPx = mat.a;
+
+    if (g_eye0Flags.x > 0.5)
+    {
+        float4 wp4 = float4(wPos, 1.0);
+        float3 e0v = float3(dot(wp4, g_eye0W2C0), dot(wp4, g_eye0W2C1), dot(wp4, g_eye0W2C2));
+        if (e0v.z > 0.15)
+        {
+            float2 e0uv = ndcToUV(float2(e0v.x * g_eye0Proj.x / e0v.z + g_eye0Proj.z,
+                                         e0v.y * g_eye0Proj.y / e0v.z + g_eye0Proj.w));
+            if (all(e0uv >= 0.002) && all(e0uv <= 0.998))
+            {
+                int2 e0px = clamp(int2(floor(e0uv * float2(hw, hh))), int2(0, 0), int2(max((int)hw - 1, 0), max((int)hh - 1, 0)));
+                float4 e0Nd = t_eye0NdVox.Load(int3(e0px, 0));
+                if (e0Nd.w > 0.05 && e0Nd.w < kSkyZ && abs(e0Nd.w - e0v.z) <= max(e0v.z * 0.03, 0.08))
+                {
+                    float3 nE0W = e0Nd.x * g_eye0W2C0.xyz +
+                                  e0Nd.y * g_eye0W2C1.xyz +
+                                  e0Nd.z * g_eye0W2C2.xyz;
+                    nE0W *= rsqrt(max(dot(nE0W, nE0W), 1e-8));
+                    if (dot(nE0W, wNrm) >= 0.94)
+                    {
+                        u_giOut[tid.xy] = t_eye0GiVox.Load(int3(e0px, 0));
+                        u_headVisOut[tid.xy] = t_eye0VisVox.Load(int3(e0px, 0));
+                        if (g_proj2AndRefl.w >= 0.5)
+                        {
+                            u_reflOut[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+                            return;
+                        }
+                        reprojOk = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!reprojOk)
+    {
     // Diffuse GI + Voxel AO hemisphere cones
     int coneCount = (quality <= 0) ? 3 : ((quality == 1) ? 5 : 7);
     float rot = ign(float2(tid.xy), frame) * (2.0 * kPi);
-    float3 giRad = 0.0;
     float giOcc = 0.0;
     [loop] for (int c = 0; c < coneCount; ++c)
     {
@@ -862,18 +867,10 @@ void CS_VoxelConeTrace(uint3 tid : SV_DispatchThreadID)
         giOcc += hit.a;
     }
     giRad /= (float)coneCount;
-    float aoVis = saturate(1.0 - (giOcc / (float)coneCount) * 0.85);
-
-    // Material properties (needed early so car-attached taillights skip the car body!)
-    float4 mat = t_matHalfCT.Load(int3(tid.xy, 0));
-    float envRefl = mat.r;
-    float roughness = clamp(mat.g, 0.03, 0.98);
-    float isCarPx = mat.a;
+    aoVis = saturate(1.0 - (giOcc / (float)coneCount) * 0.85);
 
     // Direct 3D World Lights RIS (car taillights/brake/turbo + per-map static emitters)
     int lightCount = min((int)round(g_worldFlags.y), 16);
-    float3 localSpecAcc = 0.0;
-    bool wantLocalSpec = (g_rtxStyle.z > 0.01);
     if (g_rtxParams.x > 0.01 && lightCount > 0)
     {
         float uPick = frac(rot * 0.15915494 + frame * 0.61803399);
@@ -956,7 +953,6 @@ void CS_VoxelConeTrace(uint3 tid : SV_DispatchThreadID)
     }
 
     // Soft sun shadow cone
-    float sunVis = 1.0;
     bool tracedSun = false;
     if (g_rtxParams.z > 0.01 && g_sunWorld.w > 0.05)
     {
@@ -970,6 +966,28 @@ void CS_VoxelConeTrace(uint3 tid : SV_DispatchThreadID)
     }
     float visRaw = tracedSun ? (aoVis * 0.50 + sunVis * 0.50) : aoVis;
     float visibility = lerp(0.18, 1.0, visRaw);
+
+    // Voxel-shadowed car headlights mask (prevents headlight spill through walls/hills)
+    if (g_headlight1.w > 0.01)
+    {
+        float3 lampMid = 0.5 * (g_headlight0.xyz + g_headlight1.xyz);
+        float3 toPt = wPos - lampMid;
+        float dist = length(toPt);
+        if (dist > 2.2 && dist < g_headlight0.w * 1.05)
+        {
+            float3 dPt = toPt / dist;
+            if (dot(dPt, g_headlight2.xyz) > (g_headlight2.w - 0.10))
+            {
+                float4 shH = traceCone(wPos + wNrm * (voxelSize * 0.8), -dPt, 0.06, max(dist - 1.5, 0.0), 0.9);
+                headVis = saturate(1.0 - shH.a * 1.15);
+            }
+        }
+    }
+
+    isDyn = (g_carInfo.w > 0.5 && length(wPos - g_carInfo.xyz) < 9.5) ? 1.0 : 0.0;
+    u_giOut[tid.xy] = float4(clamp(giRad, 0.0, 12.0), aoVis);
+    u_headVisOut[tid.xy] = float4(headVis, sunVis, aoVis, isDyn);
+    } // end !reprojOk
 
     // Material-aware specular reflection cone (skipped when CS_VoxelTraceRefl handles Medium/High)
     float3 reflRad = 0.0;
@@ -992,29 +1010,7 @@ void CS_VoxelConeTrace(uint3 tid : SV_DispatchThreadID)
             reflConf = max(reflConf, saturate(luma3(lsAdd) * 2.5));
         }
     }
-
-    // Voxel-shadowed car headlights mask (prevents headlight spill through walls/hills)
-    float headVis = 1.0;
-    if (g_headlight1.w > 0.01)
-    {
-        float3 lampMid = 0.5 * (g_headlight0.xyz + g_headlight1.xyz);
-        float3 toPt = wPos - lampMid;
-        float dist = length(toPt);
-        if (dist > 2.2 && dist < g_headlight0.w * 1.05)
-        {
-            float3 dPt = toPt / dist;
-            if (dot(dPt, g_headlight2.xyz) > (g_headlight2.w - 0.10))
-            {
-                float4 shH = traceCone(wPos + wNrm * (voxelSize * 0.8), -dPt, 0.06, max(dist - 1.5, 0.0), 0.9);
-                headVis = saturate(1.0 - shH.a * 1.15);
-            }
-        }
-    }
-
-    float isDyn = (g_carInfo.w > 0.5 && length(wPos - g_carInfo.xyz) < 9.5) ? 1.0 : 0.0;
-    u_giOut[tid.xy] = float4(clamp(giRad, 0.0, 12.0), aoVis);
     u_reflOut[tid.xy] = float4(clamp(reflRad, 0.0, 14.0), reflConf);
-    u_headVisOut[tid.xy] = float4(headVis, sunVis, aoVis, isDyn);
 }
 
 // =================================================================================
@@ -1424,6 +1420,7 @@ void CS_RtxAtrous(uint3 tid : SV_DispatchThreadID)
 Texture2D<float4>   t_albedoRefl     : register(t3);
 Texture2D<float>    t_depthFullRefl  : register(t4);
 Texture2D<float4>   t_normalFullRefl : register(t5);
+Texture2D<float4>   t_waterFogRefl   : register(t6);
 RWTexture2D<float4> u_ndReflOut      : register(u0);
 RWTexture2D<float4> u_matReflOut     : register(u1);
 RWTexture2D<float4> u_colReflOut     : register(u2);
@@ -1465,6 +1462,19 @@ void CS_RtxPrepRefl(uint3 tid : SV_DispatchThreadID)
     }
     float envRefl, rough, specInt, isCar;
     decodeGameMaterial(sp, hasSpec, albedo, hasAlbedo, wPos, wNrm, envRefl, rough, specInt, isCar);
+    if ((flags & 64u) != 0u && isCar < 0.5)
+    {
+        float4 wFog = t_waterFogRefl.SampleLevel(s_pointClamp, uv, 0);
+        if (all(isfinite(wFog)) && wFog.a > 0.015)
+        {
+            float wMask = smoothstep(0.015, 0.07, wFog.a);
+            float3 waterNrmW = computeWaterRippleNormal(wPos, g_mipParams.z);
+            float3 blendedN = normalize(lerp(wNrm, waterNrmW, wMask));
+            u_ndReflOut[tid.xy] = float4(viewNormalFromWorld(blendedN, g_viewToW0.xyz, g_viewToW1.xyz, g_viewToW2.xyz), nd.w);
+            envRefl = max(envRefl, 0.85 * wMask);
+            rough = min(rough, lerp(rough, 0.055, wMask));
+        }
+    }
     u_matReflOut[tid.xy] = float4(envRefl, rough, specInt, isCar);
 }
 
@@ -1909,6 +1919,7 @@ Texture2D<float>  t_depthFullComp  : register(t9);
 Texture2D<float4> t_normalFullComp : register(t10);
 Texture2D<float4> t_ndReflComp     : register(t11);
 Texture2D<float4> t_waterFogComp   : register(t12);
+Texture2D<float4> t_skyEnv360Comp  : register(t13);
 
 float4 PS_RtxComposite(VSOut i) : SV_Target
 {
@@ -2117,7 +2128,7 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
     }
 
     // Separate high-res reflection sampling ONLY on reflective pixels (skips ~70% matte pixels at 4K VR!)
-    if (hiRefl && ((g_rtxParams.y > 0.01 && (isCar > 0.5 || roughness < 0.62)) || debugView == 2))
+    if (hiRefl && ((g_rtxParams.y > 0.01 && (isCar > 0.5 || roughness < 0.62 || waterMask > 0.01)) || debugView == 2))
     {
         if (abs(g_reflScreen.x - g_fullScreen.x) < 1.5 && abs(g_reflScreen.y - g_fullScreen.y) < 1.5)
         {
@@ -2161,15 +2172,16 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
 
     // Subtle world-space micro-normal relief on dry/damp roads (flattened inside puddles)
     float3 specNrm = wNrm;
-    if (isCar < 0.5 && roadSurf > 0.05 && g_rtxStyle.y > 0.01 && dist < 42.0)
+    if (isCar < 0.5 && roadSurf > 0.05 && g_rtxStyle.y > 0.01 && dist < 40.0)
     {
-        float relScale = 0.026 * saturate(g_rtxStyle.y) * flatRoad * (1.0 - puddleMask) * smoothstep(42.0, 8.0, dist);
+        float relScale = 0.030 * saturate(g_rtxStyle.y) * flatRoad * (1.0 - puddleMask) * smoothstep(40.0, 8.0, dist);
         if (relScale > 1e-4)
         {
             const float eps = 0.14;
-            float h0 = rtxNoise2(wPos.xz * 1.65) + 0.5 * rtxNoise2(wPos.xz * 4.1);
-            float hx = rtxNoise2((wPos.xz + float2(eps, 0.0)) * 1.65) + 0.5 * rtxNoise2((wPos.xz + float2(eps, 0.0)) * 4.1);
-            float hz = rtxNoise2((wPos.xz + float2(0.0, eps)) * 1.65) + 0.5 * rtxNoise2((wPos.xz + float2(0.0, eps)) * 4.1);
+            float2 rp = wPos.xz * 2.4;
+            float h0 = rtxNoise2(rp);
+            float hx = rtxNoise2(rp + float2(eps * 2.4, 0.0));
+            float hz = rtxNoise2(rp + float2(0.0, eps * 2.4));
             specNrm = normalize(wNrm + float3((h0 - hx) * relScale / eps, 0.0, (h0 - hz) * relScale / eps));
         }
     }
@@ -2188,7 +2200,18 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
         reflMask *= smoothstep(0.10, 0.45, ndv);
     }
 
-    if (debugView == 2) return float4(clamp(reflCol * saturate(reflMask * 2.2) * max(g_rtxParams.y, 0.5), 0.0, 64.0), hdr.a);
+    if (debugView == 2)
+    {
+        float dbgW = reflMask;
+        if ((flags & 64u) != 0u && waterMask > 0.01 && isCar < 0.5)
+        {
+            float3 waterNrmDbg = computeWaterRippleNormal(wPos, g_mipParams.z);
+            float ndvDbg = saturate(dot(waterNrmDbg, -viewDir));
+            float wfDbg = 0.02 + 0.88 * pow(1.0 - ndvDbg, 5.0);
+            dbgW = max(dbgW, wfDbg * waterMask * saturate(refl.a));
+        }
+        return float4(clamp(reflCol * saturate(dbgW * 2.2) * max(g_rtxParams.y, 0.5), 0.0, 64.0), hdr.a);
+    }
 
     float3 baseRgb = max(hdr.rgb, 0.0);
     float emissiveProtect = saturate(1.0 - smoothstep(1.2, 4.0, luma3(baseRgb)));
@@ -2262,25 +2285,74 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
     else if (bhStr <= 0.01 && g_sunWorld.w > 0.05)
     {
         float engLit = (g_worldFlags.w > 0.5) ? saturate(t_lightMaskComp.SampleLevel(s_pointClamp, i.uv, 0).r) : 1.0;
-        float sunFace = saturate(dot(stableNrm, sDirNorm) * 2.5) * saturate(g_sunWorld.w);
-        float sunDark = lerp(1.0, lerp(0.42, 1.0, sunVis), shStr * 0.65 * sunFace * engLit * fogTrans * emissiveProtect * lerp(1.0, waterThrough.g, waterMask));
+        float sunFace = saturate(dot(stableNrm, sDirNorm) * 2.2) * saturate(g_sunWorld.w);
+        float wMask = lerp(1.0, waterThrough.g, waterMask);
+        float styleDay = (g_rtxStyle2.w > 0.5) ? 1.0 : 0.0;
+
+        // 2a. True Sun-vs-Shadow Dynamic Range (replaces flat 2011 lighting!)
+        float shadowFloor = lerp(0.38, 0.24, styleDay);
+        float sunDark = lerp(1.0, lerp(shadowFloor, 1.0, sunVis),
+                             shStr * lerp(0.68, 0.85, styleDay) * sunFace * engLit * fogTrans * emissiveProtect * wMask);
         rgb *= sunDark;
-        if (isCar > 0.5 && g_rtxStyle.x > 0.01 && night < 0.85)
+
+        // 2b. Directional Sky-Hemisphere Ambient Relighting inside Shadows (kills muddy grey 2011 shadows!)
+        float dayAmt = saturate(g_sunWorld.w) * (1.0 - night);
+        if (dayAmt > 0.02 && styleDay > 0.5)
         {
-            float paintMask = smoothstep(0.18, 0.45, specInt) * saturate(g_rtxStyle.x);
-            float ndlS = saturate(dot(specNrm, sDirNorm));
-            if (paintMask > 0.01 && ndlS > 0.005)
+            float3 hemiDir = normalize(lerp(wNrm, float3(0.0, 1.0, 0.0), 0.38));
+            float3 skyIrr = ((flags & 32u) != 0u)
+                ? 0.5 * (t_skyEnv360Comp.SampleLevel(s_linearWrap, dirToEquirectUV(wNrm), 0).rgb +
+                         t_skyEnv360Comp.SampleLevel(s_linearWrap, dirToEquirectUV(hemiDir), 0).rgb)
+                : 0.5 * (evalSkyDome(wNrm) + evalSkyDome(hemiDir));
+            skyIrr = min(max(skyIrr, 0.0), 1.4);
+            float shadowMask = saturate(1.0 - sunVis * engLit * sunFace);
+            float skyFill = (0.10 + 0.18 * shadowMask) * lerp(0.42, 1.0, aoVis) * dayAmt *
+                            (0.5 + 0.5 * wNrm.y) * fogTrans * emissiveProtect * (1.0 - thinAlphaMask * 0.65);
+            rgb += skyIrr * max(albedo, float3(0.04, 0.04, 0.04)) * skyFill * waterThrough;
+
+            // Crisp sunlit face lift so direct sunlight pops dramatically against cool sky shadows
+            float sunLift = smoothstep(0.45, 0.88, sunVis) * saturate(dot(stableNrm, sDirNorm)) *
+                            engLit * dayAmt * fogTrans * emissiveProtect * (1.0 - thinAlphaMask * 0.55) * 0.16;
+            rgb += g_sunColor.rgb * max(albedo, float3(0.05, 0.05, 0.05)) * sunLift * waterThrough;
+        }
+
+        // 2c. Physical RT-Shadowed Sun GGX Specular on ALL Hard Surfaces (Roads, Concrete, Metal, Wet Asphalt, Cars!)
+        float ndlS = saturate(dot(specNrm, sDirNorm));
+        if (ndlS > 0.005 && dayAmt > 0.02)
+        {
+            float3 V = -viewDir;
+            float3 H = normalize(V + sDirNorm);
+            float ndh = saturate(dot(specNrm, H));
+            float3 sunRad = g_sunColor.rgb * dayAmt;
+            float sunGate = lerp(1.0, sunVis, shStr) * fogTrans * emissiveProtect;
+            if (isCar > 0.5)
             {
-                float3 V = -viewDir;
-                float3 H = normalize(V + sDirNorm);
-                float ndh = saturate(dot(specNrm, H));
-                float aC = 0.055 * 0.055;
-                float aC2 = aC * aC;
-                float dC = ndh * ndh * (aC2 - 1.0) + 1.0;
-                float Dcc = aC2 / max(kPi * dC * dC, 1e-5);
-                float Fcc = 0.04 + 0.90 * pow(1.0 - saturate(dot(V, H)), 5.0);
-                rgb += g_sunColor.rgb * (min(Dcc, 20.0) * Fcc * ndlS * paintMask * g_sunWorld.w * (1.0 - night) * 0.16) *
-                       lerp(1.0, sunVis, shStr) * fogTrans * emissiveProtect;
+                if (g_rtxStyle.x > 0.01)
+                {
+                    float paintMask = smoothstep(0.18, 0.45, specInt) * saturate(g_rtxStyle.x);
+                    if (paintMask > 0.01)
+                    {
+                        float aC = 0.055 * 0.055;
+                        float aC2 = aC * aC;
+                        float dC = ndh * ndh * (aC2 - 1.0) + 1.0;
+                        float Dcc = aC2 / max(kPi * dC * dC, 1e-5);
+                        float Fcc = 0.04 + 0.90 * pow(1.0 - saturate(dot(V, H)), 5.0);
+                        rgb += sunRad * (min(Dcc, 22.0) * Fcc * ndlS * paintMask * 0.22) *
+                               sunGate * waterThrough * (1.0 - waterMask * 0.70);
+                    }
+                }
+            }
+            else if (styleDay > 0.5 && (roadSurf > 0.04 || envRefl > 0.03 || specInt > 0.14))
+            {
+                float a = max(roughness * roughness, 0.003);
+                float a2 = a * a;
+                float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                float D = a2 / max(kPi * denom * denom, 1e-5);
+                float F = max(envRefl, 0.04 * (0.35 + 0.65 * specInt));
+                float Fsch = F + (0.95 - F) * pow(1.0 - saturate(dot(V, H)), 5.0);
+                float surfBoost = lerp(0.12, 0.26, saturate(dampPatch * 0.7 + puddleMask + roadSurf * 0.35));
+                rgb += sunRad * (min(D, 16.0) * Fsch * ndlS * roughFade * surfBoost) *
+                       sunGate * (1.0 - thinAlphaMask * 0.88) * waterThrough * (1.0 - waterMask * 0.70);
             }
         }
     }
@@ -2288,11 +2360,11 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
     // 3. RT Multi-Bounce GI + Importance-Sampled Direct Emissive Lighting
     float3 giCol = max(gi.rgb, 0.0);
     float gLum = luma3(giCol);
-    float gComp = gLum / (1.0 + gLum * 0.22);
+    float gComp = gLum / (1.0 + gLum * 0.28);
     giCol *= gComp / max(gLum, 1e-4);
     if (isCar < 0.5) giCol *= lerp(1.0, 0.45, thinAlphaMask * 0.85);
     giCol *= waterThrough;
-    rgb += giCol * max(albedo, float3(0.05, 0.05, 0.05)) * g_rtxParams.x * 1.45 * lerp(0.35, 1.0, fogTrans);
+    rgb += giCol * max(albedo, float3(0.05, 0.05, 0.05)) * g_rtxParams.x * 1.65 * lerp(0.35, 1.0, fogTrans);
 
     // 4. Energy-conserving PBR RT Reflections + Lagarde Specular Occlusion + Single Dielectric Car Clearcoat
     float specOcc = saturate(pow(ndv + aoVis, exp2(-16.0 * roughness - 1.0)) - 1.0 + aoVis);
@@ -2316,6 +2388,34 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
         float metalHint = saturate((specInt - 0.35) * 1.8) * (1.0 - saturate(g_rtxExtra.y)) * (1.0 - saturate(dampPatch + puddleMask));
         float3 reflTint = lerp(float3(1.0, 1.0, 1.0), saturate(albedo * 1.35 + 0.18), metalHint * 0.65);
         rgb = lerp(rgb, reflCol * reflTint, reflWeight);
+
+        // 360-degree RT water surface reflections + physical Schlick Fresnel + RT-shadowed wave GGX sparkle
+        if ((flags & 64u) != 0u && waterMask > 0.01)
+        {
+            float3 waterNrmW = computeWaterRippleNormal(wPos, g_mipParams.z);
+            float3 Vw = -viewDir;
+            float ndvW = saturate(dot(waterNrmW, Vw));
+            float waterFresnel = 0.02 + 0.88 * pow(1.0 - ndvW, 5.0);
+            float waterReflW = saturate(waterFresnel * waterMask * saturate(refl.a) * g_rtxParams.y) * fogTrans * emissiveProtect;
+            rgb = lerp(rgb, reflCol, waterReflW);
+
+            float ndlW = saturate(dot(waterNrmW, sDirNorm));
+            if (ndlW > 0.005 && g_sunWorld.w > 0.05)
+            {
+                float3 Hw = normalize(Vw + sDirNorm);
+                float ndhW = saturate(dot(waterNrmW, Hw));
+                const float aW = 0.045 * 0.045;
+                const float aW2 = aW * aW;
+                float dW = ndhW * ndhW * (aW2 - 1.0) + 1.0;
+                float Dw = aW2 / max(kPi * dW * dW, 1e-5);
+                float Fw = 0.02 + 0.96 * pow(1.0 - saturate(dot(Vw, Hw)), 5.0);
+                float3 wSunCol = (bhStr > 0.01)
+                    ? (float3(1.0, 0.80, 0.56) * (bhStr * tScale * 1.15))
+                    : (g_sunColor.rgb * g_sunWorld.w * (1.0 - night) * 1.35);
+                rgb += wSunCol * (min(Dw, 28.0) * Fw * ndlW * 0.28) *
+                       lerp(1.0, sunVis, shStr) * waterMask * fogTrans * emissiveProtect;
+            }
+        }
     }
 
     // 5. Subsurface Foliage Backlight Glow (Valley trees, Lagoon palms, trackside grass)
@@ -2347,7 +2447,8 @@ float4 PS_RtxComposite(VSOut i) : SV_Target
         }
         else if (night < 0.75 && g_sunWorld.w > 0.05)
         {
-            atmoAdd = (g_sunColor.rgb * (mie * 0.035) + g_skyColor.rgb * 0.018) *
+            float3 rayleigh = lerp(float3(0.38, 0.58, 0.95), g_skyColor.rgb, 0.55) * 0.028;
+            atmoAdd = (g_sunColor.rgb * (mie * 0.042) + rayleigh) *
                       (g_sunWorld.w * (1.0 - night) * atmoDist);
         }
         rgb += atmoAdd * (g_rtxStyle2.z * emissiveProtect);

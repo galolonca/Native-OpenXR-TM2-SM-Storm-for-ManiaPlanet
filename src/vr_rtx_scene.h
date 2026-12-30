@@ -16,17 +16,17 @@
 
 struct alignas(16) VRRtxWorldVert {
     float pos[3];
-    float pad0;
+    float u;
     float nrm[3];
-    float pad1;
+    float v;
 };
 static_assert(sizeof(VRRtxWorldVert) == 32, "VRRtxWorldVert size mismatch");
 
 struct alignas(16) VRRtxWorldGeoDesc {
     uint32_t vtxOffset;
     uint32_t idxOffset;
-    uint32_t flags;      // bit0=ready, bit1=dynamic, bit2=hasRealAlbedo, bit3=alphaCutout
-    uint32_t pad;
+    uint32_t flags;      // bit0=ready, bit1=dynamic, bit2=hasRealAlbedo, bit3=alphaCutout, bit4=hasAtlasTile
+    uint32_t atlasTile;
     float    baseAlbedo[4];
 };
 static_assert(sizeof(VRRtxWorldGeoDesc) == 32, "VRRtxWorldGeoDesc size mismatch");
@@ -56,6 +56,7 @@ struct VRRtxStaticInstance {
 struct VRRtxProtoUploadItem {
     uint32_t protoId = 0;
     uint32_t flags = 0;
+    uint32_t atlasTile = 0;
     float    baseAlbedo[4] = { 0.45f, 0.45f, 0.45f, 1.0f };
     std::vector<VRRtxWorldVert> verts;
     std::vector<uint32_t>       indices;
@@ -70,6 +71,7 @@ struct VRRtxSceneStats {
     uint32_t dynDrawCount = 0;
     uint32_t dynTriCountK = 0;
     uint32_t staticEmitterCount = 0;
+    uint32_t atlasTileCount = 0;
     uint64_t resetEpoch = 0;
 };
 
@@ -125,6 +127,8 @@ bool CopyNewPrototypesForDxr(const uint8_t* alreadyUploaded, uint32_t maxProtos,
                              std::vector<VRRtxProtoUploadItem>& outItems);
 bool ConsumeAlbedoDirty();
 void CopyAllProtoAlbedos(VRRtxWorldGeoDesc* outDescs, uint32_t maxProtos);
+bool CreateDiffuseAtlasSharedHandle(HANDLE& outHandle, uint64_t& outDevEpoch);
+uint64_t GetDiffuseAtlasDevEpoch();
 void CollectClosestStaticInstances(const float camPos[3], float maxDist, uint32_t maxCount,
                                    const uint8_t* readyMask, uint32_t maskLen,
                                    std::vector<VRRtxStaticInstance>& outInsts);

@@ -173,9 +173,13 @@ public:
     bool ConsumeShootManiaRecenterFlag();
     void SetGameVibration(float left, float right);
     void NotifyNonVrDriveInput();
-    void StartRepositionMode(int mode); // 1..HUD_PANEL_COUNT = Race HUD panel (mode-1), REPOS_MODE_WHEEL = Air Wheel
+    void StartRepositionMode(int mode); // 1..HUD_PANEL_COUNT = Race HUD panel (mode-1), REPOS_MODE_WHEEL = Air Wheel, REPOS_MODE_CHAT, REPOS_MODE_PASSTHROUGH
     bool IsRepositionModeActive() const { return m_repositionMode.load(std::memory_order_relaxed) != 0; }
     int  GetRepositionMode() const { return m_repositionMode.load(std::memory_order_relaxed); }
+    void GetPassthroughCapabilities(bool& outFb, bool& outAlphaBlend, bool& outRuntimeOk) const;
+    void RequestCleanPhotoCapture();
+    bool GetLastPhotoToast(wchar_t* outBuf, size_t cap) const;
+    void SendReplayPauseToggle();
     int  GetEffectiveControllerProfile(int& outDetected,
                                        char* outSysName, size_t sysCap,
                                        char* outXrPath, size_t pathCap) const;
@@ -230,21 +234,29 @@ private:
                             float uMin, float vMin, float uSize, float vSize,
                             float vigStrength = 0.0f, float vigInner = 0.55f, float vigOuter = 1.25f,
                             float casStrength = 0.0f, uint32_t srcW = 0, uint32_t srcH = 0,
-                            float fadeBlack = 0.0f, int upscalerMode = VR_UPSCALE_OFF_CAS);
+                            float fadeBlack = 0.0f, int upscalerMode = VR_UPSCALE_OFF_CAS,
+                            bool allowPassthroughMask = false, int eyeIdx = 0,
+                            const XrView* eyeView = nullptr, const VRConfig* ptCfg = nullptr,
+                            bool ptHighlightBorder = false);
+    bool EnsurePassthroughState(bool wantActive);
+    void DestroyPassthroughResources();
+    bool CaptureCleanPhotoPng(ID3D11ShaderResourceView* srcSrv, uint32_t w, uint32_t h, DXGI_FORMAT fmt);
+    XrPosef ComputeChatPose(const VRConfig& cfg) const;
+    XrPosef ComputePassthroughPose(const VRConfig& cfg) const;
     bool BlitRearMirrorToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* srcSRV,
                                    bool repositioning, float fadeBlack = 0.0f);
     bool BlitToSwapchain(OpenXRSwapchain& sc, ID3D11Texture2D* gameBackBuffer,
                          float uMin, float vMin, float uSize, float vSize,
                          float vigStrength = 0.0f, float vigInner = 0.55f, float vigOuter = 1.25f,
                          float casStrength = 0.0f, float fadeBlack = 0.0f);
-    void RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDesktopMirrorMode mode, float zoom);
+    void RenderDesktopMirror(ID3D11Texture2D* gameBackBuffer, VRDesktopMirrorMode mode, float zoom, bool crop16x9 = false);
     bool BlitUIQuadToSwapchain(OpenXRSwapchain& sc, ID3D11ShaderResourceView* uiSRV,
                                uint32_t texW, uint32_t texH,
                                float cursorU, float cursorV, bool cursorVisible,
                                bool isOpaqueMode, bool isLaser = false,
                                float uMin = 0.0f, float vMin = 0.0f, float uSize = 1.0f, float vSize = 1.0f,
                                bool slateBacking = false, bool deskGrabBar = false, bool isDragging = false,
-                               float fadeBlack = 0.0f);
+                               float fadeBlack = 0.0f, float uiOpacity = 1.0f);
     void CompositeWorldAndUIToRTV(ID3D11RenderTargetView* targetRTV, uint32_t width, uint32_t height);
     void BlitSRVToRTV(ID3D11RenderTargetView* targetRTV, ID3D11ShaderResourceView* srcSRV, uint32_t width, uint32_t height);
 
@@ -269,7 +281,7 @@ private:
                               bool btnMenu, bool btnL3, bool btnR3,
                               bool deferBtnAToRelease, bool btnAConsumedByMenu,
                               bool deferBtnMenuToRelease, bool btnMenuConsumedByMenu);
-    void UpdateLaserPointer(bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH, float trigL, float trigR);
+    void UpdateLaserPointer(bool quadInteractive, const XrPosef& quadPose, float quadW, float quadH, float trigL, float trigR, float curveDeg = 0.0f);
     bool RenderControllerOverlayLayer(const XrView views[2], XrCompositionLayerProjection& outLayer,
                                       XrCompositionLayerProjectionView outProjViews[2],
                                       bool hideCtrlShells = false);
@@ -355,6 +367,15 @@ private:
     PFN_xrApplyHapticFeedback m_xrApplyHapticFeedback = nullptr;
     PFN_xrGetCurrentInteractionProfile m_xrGetCurrentInteractionProfile = nullptr;
     PFN_xrPathToString m_xrPathToString = nullptr;
+    PFN_xrEnumerateEnvironmentBlendModes m_xrEnumerateEnvironmentBlendModes = nullptr;
+    PFN_xrCreatePassthroughFB m_xrCreatePassthroughFB = nullptr;
+    PFN_xrDestroyPassthroughFB m_xrDestroyPassthroughFB = nullptr;
+    PFN_xrPassthroughStartFB m_xrPassthroughStartFB = nullptr;
+    PFN_xrPassthroughPauseFB m_xrPassthroughPauseFB = nullptr;
+    PFN_xrCreatePassthroughLayerFB m_xrCreatePassthroughLayerFB = nullptr;
+    PFN_xrDestroyPassthroughLayerFB m_xrDestroyPassthroughLayerFB = nullptr;
+    PFN_xrPassthroughLayerPauseFB m_xrPassthroughLayerPauseFB = nullptr;
+    PFN_xrPassthroughLayerResumeFB m_xrPassthroughLayerResumeFB = nullptr;
 
     XrInstance m_instance = XR_NULL_HANDLE;
     XrSystemId m_systemId = XR_NULL_SYSTEM_ID;
@@ -369,6 +390,16 @@ private:
     bool m_extCompositionLayerDepth = false;
     bool m_depthRuntimeOk = true;
     bool m_loggedFirstDepthSubmit = false;
+    bool m_extCompositionLayerCylinder = false;
+    bool m_cylinderRuntimeOk = true;
+    bool m_loggedFirstCylinder = false;
+    bool m_extFbPassthrough = false;
+    bool m_supportsFbPassthrough = false;
+    bool m_supportsAlphaBlend = false;
+    bool m_passthroughRuntimeOk = true;
+    XrPassthroughFB m_fbPassthrough = XR_NULL_HANDLE;
+    XrPassthroughLayerFB m_fbPassthroughLayer = XR_NULL_HANDLE;
+    bool m_fbPassthroughActive = false;
     DXGI_FORMAT m_depthSwapchainFormat = DXGI_FORMAT_UNKNOWN;
     char m_systemName[256] = {};
     char m_xrProfileStr[128] = {};
@@ -421,6 +452,7 @@ private:
     ID3D11Buffer* m_cbParams = nullptr;
     ID3D11Buffer* m_cbUiParams = nullptr;
     ID3D11Buffer* m_cbMirrorParams = nullptr;
+    ID3D11Buffer* m_cbPassthroughParams = nullptr;
 
     ID3D11Texture2D* m_copyTex = nullptr;
     ID3D11ShaderResourceView* m_copySRV = nullptr;
@@ -476,6 +508,8 @@ private:
     OpenXRSwapchain m_overlaySwapchain;
     OpenXRSwapchain m_perfSwapchain;
     OpenXRSwapchain m_rearMirrorSwapchain;
+    OpenXRSwapchain m_chatSwapchain;
+    OpenXRSwapchain m_smHitSwapchain;
     OpenXRSwapchain m_hudSwapchains[HUD_PANEL_COUNT];
     VRControllerRenderer m_ctrlRenderer;
 
@@ -601,7 +635,14 @@ private:
     bool m_ctrlSyncedThisFrame = false;
     float m_lastTrigL = 0.0f;
     float m_lastTrigR = 0.0f;
-    bool m_prevCtrlShortcut[3] = { false, false, false };
+    bool m_prevCtrlShortcut[5] = { false, false, false, false, false };
+    bool m_peekHudHeld = false;
+    bool m_prevPhotoBtnA = false;
+    ULONGLONG m_lastPhotoTickMs = 0;
+    std::atomic<bool> m_photoCapturePending{ false };
+    mutable std::mutex m_photoToastMutex;
+    wchar_t m_lastPhotoToast[128] = {};
+    ULONGLONG m_lastPhotoToastMs = 0;
     ULONGLONG m_menuComboDownMs = 0;
     bool m_menuComboLatched = false;
     bool m_prevRawBtnA = false;

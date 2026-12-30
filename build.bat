@@ -1,8 +1,18 @@
 @echo off
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" (
+    for /f "usebackq delims=" %%I in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do (
+        if exist "%%I\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%I\VC\Auxiliary\Build\vcvars64.bat"
+    )
+)
+if not exist "%VCVARS%" (
+    echo Failed to locate vcvars64.bat!
+    exit /b 1
+)
+call "%VCVARS%"
 if %ERRORLEVEL% NEQ 0 (
-    echo Failed to initialize VS 2022 x64 environment!
+    echo Failed to initialize MSVC x64 environment!
     exit /b 1
 )
 
@@ -31,6 +41,14 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
+set AUTOTEST_DEFINE=
+if /i "%~1"=="release" (
+    set AUTOTEST_DEFINE=/DTM2VR_NO_AUTOTEST
+    echo  BUILD MODE: RELEASE ^(TM2VR_NO_AUTOTEST^)
+) else (
+    echo  BUILD MODE: DEV ^(with autotest harness^)
+)
+
 echo ==================================================
 echo  Compiling src\vr_rtx_scene.cpp
 echo ==================================================
@@ -50,9 +68,27 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo ==================================================
+echo  Compiling src\vr_rtx_voxel.cpp
+echo ==================================================
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Iobj\tmvs_gen /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_rtx_voxel.cpp /Fo:obj\vr_rtx_voxel.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\vr_rtx_voxel.cpp!
+    exit /b 1
+)
+
+echo ==================================================
+echo  Compiling src\vr_rtx_dxr.cpp
+echo ==================================================
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Iobj\tmvs_gen /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_rtx_dxr.cpp /Fo:obj\vr_rtx_dxr.obj
+if %ERRORLEVEL% NEQ 0 (
+    echo Build Failed for src\vr_rtx_dxr.cpp!
+    exit /b 1
+)
+
+echo ==================================================
 echo  Compiling src\vr_autotest.cpp
 echo ==================================================
-cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Isrc\minhook /Ithird_party\tmvs\src /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS src\vr_autotest.cpp /Fo:obj\vr_autotest.obj
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /utf-8 /Iinclude /Isrc /Isrc\minhook /Ithird_party\tmvs\src /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS %AUTOTEST_DEFINE% src\vr_autotest.cpp /Fo:obj\vr_autotest.obj
 if %ERRORLEVEL% NEQ 0 (
     echo Build Failed for src\vr_autotest.cpp!
     exit /b 1
@@ -70,7 +106,7 @@ if %ERRORLEVEL% NEQ 0 (
 echo ==================================================
 echo  Compiling bin\d3d11.dll (OpenXR VR + TMVS single-file)
 echo ==================================================
-cl %CFLAGS% src\d3d11_proxy.cpp %COMMON_SRC% /Fo:obj\ /Fe:bin\d3d11.dll /link obj\d3d11_thunks.obj obj\vr_rtx_scene.obj obj\vr_rtx.obj obj\vr_autotest.obj obj\tmvs_bridge.obj obj\tmvs_core.lib obj\tmvs_sounds.res %DLL_LIBS% /DEF:src\d3d11.def
+cl %CFLAGS% src\d3d11_proxy.cpp %COMMON_SRC% /Fo:obj\ /Fe:bin\d3d11.dll /link obj\d3d11_thunks.obj obj\vr_rtx_scene.obj obj\vr_rtx.obj obj\vr_rtx_voxel.obj obj\vr_rtx_dxr.obj obj\vr_autotest.obj obj\tmvs_bridge.obj obj\tmvs_core.lib obj\tmvs_sounds.res %DLL_LIBS% /DEF:src\d3d11.def
 if %ERRORLEVEL% NEQ 0 (
     echo Build Failed for d3d11.dll!
     exit /b 1

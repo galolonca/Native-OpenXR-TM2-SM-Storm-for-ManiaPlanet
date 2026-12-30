@@ -23,6 +23,7 @@
 #include "water11.h"
 #include "watercalm11.h"
 #include "../third_party/tmvs/src/audio.h"
+#include "../third_party/tmvs/src/image.h"
 #include "../third_party/tmvs/src/log.h"
 
 #include <algorithm>
@@ -723,6 +724,7 @@ VRGateFlags ReadVRGates() {
         rtxS.localSpec = cfg.rtxLocalSpec;
         rtxS.foliageGlow = cfg.rtxFoliageGlow;
         rtxS.atmoGlow = cfg.rtxAtmoGlow;
+        rtxS.waterReflections = cfg.rtxWaterReflections;
     }
     if (g_autotestRtxOverrideActive.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> al(g_autotestRtxMutex);
@@ -1697,6 +1699,7 @@ void OnPresent(IDXGISwapChain* sc, ID3D11Texture2D* backBuffer) {
     // Periodic TMVS helpers (NEVER call gamecamera!)
     tmvs_mp::maplook::tick();
     tmvs_mp::game::tick();
+    OnEnvOrMapTick();
 
     const VRGateFlags gates = ReadVRGates();
     if (gates.expEngineTweaks && enabled) {
@@ -1926,9 +1929,16 @@ void ToggleUseMapLooks() {
 
 void ResetCurrentPreset() {
     tmshaders::Config& cfg = tmshaders::Config::get();
-    int idx = FindBuiltInPresetIndex(cfg.basePreset());
-    if (idx < 0) idx = 0;
-    SetPresetByIndex(idx);
+    const bool keepEnabled = GetTmvsEnabledAtomic().load(std::memory_order_relaxed);
+    if (!cfg.revertToBase()) {
+        int idx = FindBuiltInPresetIndex(cfg.basePreset());
+        if (idx < 0) idx = 0;
+        SetPresetByIndex(idx);
+        return;
+    }
+    cfg.settings.enabled = keepEnabled;
+    cfg.markDirty();
+    g_lookDirty.store(true, std::memory_order_relaxed);
 }
 
 void ResetExpDefaultsToSafe() {
@@ -2153,16 +2163,26 @@ void ApplyAutotestLook(int skyMode, float skyRotationDeg, float fogDensity,
         s.skyColor[2] = 0.75f;
     } else {
         switch (skyMode) {
-            case 0: s.skyColor[0] = 0.55f; s.skyColor[1] = 0.72f; s.skyColor[2] = 1.00f; s.tint = 0.0f; break;
-            case 1: s.skyColor[0] = 0.50f; s.skyColor[1] = 0.68f; s.skyColor[2] = 1.00f; s.tint = 0.0f; break;
-            case 2: s.skyColor[0] = 0.22f; s.skyColor[1] = 0.34f; s.skyColor[2] = 0.62f; s.tint = 0.0f; break;
+            case 0: s.skyColor[0] = 0.55f; s.skyColor[1] = 0.72f; s.skyColor[2] = 1.00f; s.tint = 0.0f; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f; break;
+            case 1:
+                s.skyColor[0] = 0.50f; s.skyColor[1] = 0.68f; s.skyColor[2] = 1.00f; s.tint = 0.0f;
+                s.volumetricClouds = 0.85f; s.cloudCoverage = 0.48f;
+                if (skyRotationDeg >= 200.0f && skyRotationDeg <= 260.0f) {
+                    s.sunElevationOverride = 10.0f;
+                    s.skyColor[0] = 0.78f; s.skyColor[1] = 0.52f; s.skyColor[2] = 0.42f;
+                } else {
+                    s.sunElevationOverride = 36.0f;
+                }
+                break;
+            case 2: s.skyColor[0] = 0.22f; s.skyColor[1] = 0.34f; s.skyColor[2] = 0.62f; s.tint = 0.0f; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f; break;
             case 3:
                 s.skyColor[0] = 0.28f; s.skyColor[1] = 0.32f; s.skyColor[2] = 0.48f;
                 s.tint = 0.0f;
+                s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f;
                 if (s.skyEffectSize < 0.1f) s.skyEffectSize = 1.5f;
                 break;
-            case 4: s.skyColor[0] = 0.25f; s.skyColor[1] = 0.78f; s.skyColor[2] = 0.68f; break;
-            case 5: s.skyColor[0] = 0.36f; s.skyColor[1] = 0.46f; s.skyColor[2] = 0.72f; s.tint = 0.0f; break;
+            case 4: s.skyColor[0] = 0.25f; s.skyColor[1] = 0.78f; s.skyColor[2] = 0.68f; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f; break;
+            case 5: s.skyColor[0] = 0.36f; s.skyColor[1] = 0.46f; s.skyColor[2] = 0.72f; s.tint = 0.0f; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f; break;
             default: break;
         }
     }
@@ -2201,6 +2221,286 @@ void GetAutotestSceneInfo(bool& outEffectsRan, bool& outCameraFound, bool& outDe
     outCarValid = g_uiCarValid.load(std::memory_order_relaxed);
     outGpuMs0 = g_uiGpuMs0.load(std::memory_order_relaxed);
     outGpuMs1 = g_uiGpuMs1.load(std::memory_order_relaxed);
+}
+
+// ============================================================================
+// Step 4: PNG Photo helper, Per-Mode Lighting Persistence & Harmonious Random
+// ============================================================================
+namespace {
+std::mutex  g_lookEnvMutex;
+std::string g_lastLookEnvKey;
+uint32_t    g_lastLookMapSeq = 0;
+bool        g_lookEnvInited = false;
+int         g_lastRandomIdx = -1;
+char        g_lastLookLabel[64] = {};
+
+struct HarmoniousLook {
+    const char* label;
+    tmshaders::Preset preset;
+    int   skyMode;
+    float sunElev;
+    float skyRot;
+    float clouds;
+    float rain;
+    float wetness;
+    float fog;
+    int   rtxStyle;
+};
+
+static const HarmoniousLook kHarmoniousLooks[] = {
+    { "Day Photoreal",     tmshaders::Preset::Vibrant,    1, 38.0f,  25.0f, 0.70f, 0.0f, 0.0f, 0.25f, VR_RTX_STYLE_PHOTOREAL },
+    { "Clear Noon",        tmshaders::Preset::Realistic,  1, 52.0f, 110.0f, 0.40f, 0.0f, 0.0f, 0.18f, VR_RTX_STYLE_PHOTOREAL },
+    { "Golden Sunset",     tmshaders::Preset::GoldenHour, 1, 10.0f, 230.0f, 0.85f, 0.0f, 0.0f, 0.32f, VR_RTX_STYLE_PHOTOREAL },
+    { "Amber Dusk",        tmshaders::Preset::Dreamy,     1,  8.0f, 195.0f, 0.65f, 0.0f, 0.0f, 0.38f, VR_RTX_STYLE_CINEMATIC },
+    { "Starry Night",      tmshaders::Preset::Night,      2, -1.0f,  40.0f, 0.00f, 0.0f, 0.0f, 0.24f, VR_RTX_STYLE_CINEMATIC },
+    { "Neon Night",        tmshaders::Preset::Neon,       2, -1.0f, 150.0f, 0.00f, 0.0f, 0.25f,0.28f, VR_RTX_STYLE_CINEMATIC },
+    { "Black Hole Gold",   tmshaders::Preset::Horizon,    3, -1.0f, 150.0f, 0.00f, 0.0f, 0.15f,0.26f, VR_RTX_STYLE_CINEMATIC },
+    { "Aurora Borealis",   tmshaders::Preset::Aurora,     4, -1.0f,  80.0f, 0.00f, 0.0f, 0.10f,0.28f, VR_RTX_STYLE_PHOTOREAL },
+    { "Ring World",        tmshaders::Preset::Realistic,  5, -1.0f, 210.0f, 0.00f, 0.0f, 0.00f,0.22f, VR_RTX_STYLE_PHOTOREAL },
+    { "Crisp Rain",        tmshaders::Preset::RainyDay,   1, 28.0f,  60.0f, 0.90f, 0.55f,0.55f,0.34f, VR_RTX_STYLE_CINEMATIC },
+};
+
+void SanitizeVrSafeLook(tmshaders::Settings& s) {
+    s.lensDrops = false;
+    s.puddles = 0.0f;
+    s.reflections = 0.0f;
+    s.motionBlur = 0.0f;
+    s.depthOfField = 0.0f;
+    s.lensFlare = 0.0f;
+    s.chromaticAberration = 0.0f;
+    s.vignette = 0.0f;
+    s.filmGrain = 0.0f;
+}
+} // namespace
+
+bool WriteRgbPng(const wchar_t* fullPath, const unsigned char* rgb, int width, int height) {
+    if (!fullPath || !fullPath[0] || !rgb || width <= 0 || height <= 0) return false;
+    return tmshaders::image::writePng(std::wstring(fullPath), rgb, width, height);
+}
+
+bool GetLastAppliedLookName(char* outBuf, size_t cap) {
+    if (!outBuf || cap == 0) return false;
+    std::lock_guard<std::mutex> lk(g_lookEnvMutex);
+    snprintf(outBuf, cap, "%s", g_lastLookLabel);
+    return g_lastLookLabel[0] != '\0';
+}
+
+void ApplyRandomHarmoniousLook(const char* envKey) {
+    constexpr int kCount = static_cast<int>(sizeof(kHarmoniousLooks) / sizeof(kHarmoniousLooks[0]));
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    unsigned int seed = static_cast<unsigned int>(qpc.QuadPart ^ (GetTickCount64() << 5));
+    int pick = static_cast<int>(seed % kCount);
+    if (pick == g_lastRandomIdx && kCount > 1) {
+        pick = (pick + 1 + static_cast<int>((seed >> 7) % (kCount - 1))) % kCount;
+    }
+    g_lastRandomIdx = pick;
+    const HarmoniousLook& lk = kHarmoniousLooks[pick];
+
+    tmshaders::Config& tcfg = tmshaders::Config::get();
+    const bool keepEnabled = GetTmvsEnabledAtomic().load(std::memory_order_relaxed);
+    const float keepWater = tcfg.settings.waterClarity;
+    const int keepAa = tcfg.settings.antiAliasing;
+    const float keepSound = tcfg.settings.weatherSound;
+    const bool keepAutoQ = tcfg.settings.autoQuality;
+    const float keepTargetFps = tcfg.settings.targetFps;
+
+    tcfg.selectPreset(tmshaders::presetName(lk.preset));
+    tmshaders::Settings& s = tcfg.settings;
+    s.enabled = keepEnabled;
+    s.waterClarity = keepWater;
+    s.antiAliasing = keepAa;
+    s.weatherSound = keepSound;
+    s.autoQuality = keepAutoQ;
+    s.targetFps = keepTargetFps;
+    s.skyMode = lk.skyMode;
+    s.sunElevationOverride = lk.sunElev;
+    s.skyRotation = lk.skyRot;
+    s.volumetricClouds = lk.clouds;
+    s.cloudCoverage = (lk.clouds > 0.1f) ? 0.48f : 0.0f;
+    s.rain = lk.rain;
+    s.wetness = lk.wetness;
+    s.fogDensity = lk.fog;
+    s.tint = 0.0f;
+    if (lk.skyMode == 1 && lk.sunElev < 15.0f) {
+        s.skyColor[0] = 0.78f; s.skyColor[1] = 0.52f; s.skyColor[2] = 0.42f;
+    } else if (lk.skyMode == 1) {
+        s.skyColor[0] = 0.50f; s.skyColor[1] = 0.68f; s.skyColor[2] = 1.00f;
+    } else if (lk.skyMode == 3) {
+        s.skyColor[0] = 0.28f; s.skyColor[1] = 0.32f; s.skyColor[2] = 0.48f;
+        if (s.skyEffectSize < 0.5f) s.skyEffectSize = 1.25f;
+    } else if (lk.skyMode == 4) {
+        s.skyColor[0] = 0.25f; s.skyColor[1] = 0.78f; s.skyColor[2] = 0.68f;
+    } else if (lk.skyMode == 5) {
+        s.skyColor[0] = 0.36f; s.skyColor[1] = 0.46f; s.skyColor[2] = 0.72f;
+    } else {
+        s.skyColor[0] = 0.22f; s.skyColor[1] = 0.34f; s.skyColor[2] = 0.62f;
+    }
+    SanitizeVrSafeLook(s);
+    tcfg.markDirty();
+
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        VRConfig& vc = GetVRConfig();
+        if (vc.rtxMode != VR_RTX_OFF) {
+            ApplyRtxStylePresetToConfigUnlocked(vc, lk.rtxStyle);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lkM(g_lookEnvMutex);
+        snprintf(g_lastLookLabel, sizeof(g_lastLookLabel), "%s", lk.label);
+    }
+    g_lookDirty.store(true, std::memory_order_relaxed);
+    LOG("TMVS: Random look applied for [%s] -> '%s' (sky=%d, elev=%.0f, rtxStyle=%d)",
+        envKey && envKey[0] ? envKey : "global", lk.label, lk.skyMode, lk.sunElev, lk.rtxStyle);
+}
+
+void SaveCurrentLookForEnv(const char* envKey) {
+    if (!envKey || envKey[0] == '\0') return;
+    std::string key = SanitizeProfileKey(envKey);
+    if (key.empty()) return;
+    const std::string code = tmshaders::shareCodeFor(tmshaders::Config::get().settings);
+    if (code.empty()) return;
+    std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+    VRConfig& vc = GetVRConfig();
+    ModeLookProfile lp{};
+    lp.hasSaved = true;
+    lp.tmvsCode = code;
+    lp.rtxStylePreset = std::clamp(vc.rtxStylePreset, 0, VR_RTX_STYLE_COUNT - 1);
+    vc.modeLooks[key] = lp;
+    SaveVRConfigUnlocked(vc);
+    LOG("TMVS: Saved custom look for mode [%s] (rtxStyle=%d, codeLen=%zu)",
+        key.c_str(), lp.rtxStylePreset, lp.tmvsCode.size());
+}
+
+void ClearSavedLookForEnv(const char* envKey) {
+    if (!envKey || envKey[0] == '\0') return;
+    std::string key = SanitizeProfileKey(envKey);
+    if (key.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        VRConfig& vc = GetVRConfig();
+        vc.modeLooks.erase(key);
+        SaveVRConfigUnlocked(vc);
+    }
+    ApplyRandomHarmoniousLook(key.c_str());
+}
+
+void ApplyQuickPhotoSky(int presetKind) {
+    if (presetKind == 6) {
+        ApplyRandomHarmoniousLook("photo");
+        return;
+    }
+    tmshaders::Config& tcfg = tmshaders::Config::get();
+    tmshaders::Settings& s = tcfg.settings;
+    s.tint = 0.0f;
+    switch (presetKind) {
+        case 0: // Day
+            s.skyMode = 1; s.sunElevationOverride = 38.0f; s.volumetricClouds = 0.75f; s.cloudCoverage = 0.48f;
+            s.skyColor[0] = 0.50f; s.skyColor[1] = 0.68f; s.skyColor[2] = 1.00f;
+            break;
+        case 1: // Sunset
+            s.skyMode = 1; s.sunElevationOverride = 10.0f; s.skyRotation = 230.0f; s.volumetricClouds = 0.85f; s.cloudCoverage = 0.50f;
+            s.skyColor[0] = 0.78f; s.skyColor[1] = 0.52f; s.skyColor[2] = 0.42f;
+            break;
+        case 2: // Stars
+            s.skyMode = 2; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f;
+            s.skyColor[0] = 0.22f; s.skyColor[1] = 0.34f; s.skyColor[2] = 0.62f;
+            break;
+        case 3: // Black Hole
+            s.skyMode = 3; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f;
+            if (s.skyEffectSize < 0.5f) s.skyEffectSize = 1.35f;
+            s.skyColor[0] = 0.28f; s.skyColor[1] = 0.32f; s.skyColor[2] = 0.48f;
+            break;
+        case 4: // Aurora
+            s.skyMode = 4; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f;
+            s.skyColor[0] = 0.25f; s.skyColor[1] = 0.78f; s.skyColor[2] = 0.68f;
+            break;
+        case 5: // Ring World
+            s.skyMode = 5; s.sunElevationOverride = -1.0f; s.volumetricClouds = 0.0f;
+            s.skyColor[0] = 0.36f; s.skyColor[1] = 0.46f; s.skyColor[2] = 0.72f;
+            break;
+        default: break;
+    }
+    tcfg.markDirty();
+    g_lookDirty.store(true, std::memory_order_relaxed);
+}
+
+void OnEnvOrMapTick() {
+    if (VRAutotest::IsActive()) return;
+    if (!GetTmvsEnabledAtomic().load(std::memory_order_relaxed)) return;
+
+    static ULONGLONG s_lastEnvTickMs = 0;
+    const ULONGLONG nowMs = GetTickCount64();
+    if (nowMs - s_lastEnvTickMs < 250ull) return;
+    s_lastEnvTickMs = nowMs;
+
+    char envKey[64] = {};
+    uint32_t mapSeq = 0;
+    if (!GameHooks::GetActiveEnvKey(envKey, sizeof(envKey), &mapSeq) || envKey[0] == '\0') {
+        return;
+    }
+    const std::string curEnv(envKey);
+    bool envChanged = false;
+    bool mapChanged = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lookEnvMutex);
+        if (!g_lookEnvInited || curEnv != g_lastLookEnvKey) {
+            envChanged = true;
+            g_lastLookEnvKey = curEnv;
+            g_lastLookMapSeq = mapSeq;
+            g_lookEnvInited = true;
+        } else if (mapSeq != g_lastLookMapSeq) {
+            mapChanged = true;
+            g_lastLookMapSeq = mapSeq;
+        }
+    }
+    if (!envChanged && !mapChanged) return;
+
+    bool randomMode = false;
+    ModeLookProfile saved{};
+    {
+        std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+        const VRConfig& vc = GetVRConfig();
+        randomMode = vc.randomLookMode;
+        auto it = vc.modeLooks.find(curEnv);
+        if (it != vc.modeLooks.end() && it->second.hasSaved && !it->second.tmvsCode.empty()) {
+            saved = it->second;
+        }
+    }
+
+    if (randomMode) {
+        ApplyRandomHarmoniousLook(curEnv.c_str());
+    } else if (envChanged) {
+        if (saved.hasSaved) {
+            tmshaders::Settings look = tmshaders::Config::get().settings;
+            tmshaders::ShareStats stats{};
+            std::string err;
+            if (tmshaders::decodeShareCode(saved.tmvsCode, look, stats, err)) {
+                look.enabled = GetTmvsEnabledAtomic().load(std::memory_order_relaxed);
+                tmshaders::Config::get().settings = look;
+                tmshaders::Config::get().markDirty();
+                {
+                    std::lock_guard<std::mutex> lock(GetVRConfigMutex());
+                    VRConfig& vc = GetVRConfig();
+                    if (saved.rtxStylePreset != VR_RTX_STYLE_CUSTOM) {
+                        ApplyRtxStylePresetToConfigUnlocked(vc, saved.rtxStylePreset);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lkM(g_lookEnvMutex);
+                    snprintf(g_lastLookLabel, sizeof(g_lastLookLabel), "Saved (%s)", curEnv.c_str());
+                }
+                g_lookDirty.store(true, std::memory_order_relaxed);
+                LOG("TMVS: Restored saved look for mode [%s] (applied=%d, rtxStyle=%d)",
+                    curEnv.c_str(), stats.applied, saved.rtxStylePreset);
+            } else {
+                ApplyRandomHarmoniousLook(curEnv.c_str());
+            }
+        } else {
+            ApplyRandomHarmoniousLook(curEnv.c_str());
+        }
+    }
 }
 
 } // namespace TMVSBridge

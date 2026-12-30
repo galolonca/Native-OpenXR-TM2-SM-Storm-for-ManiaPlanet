@@ -1,4 +1,31 @@
 #include "vr_autotest.h"
+
+#ifdef TM2VR_NO_AUTOTEST
+
+namespace VRAutotest {
+
+void Initialize() {}
+void Shutdown(bool) {}
+bool IsActive() { return false; }
+bool IsMockHmdEnabled() { return false; }
+bool GetOverrideSwapChainSize(uint32_t&, uint32_t&) { return false; }
+void OnWindowAttached(HWND) {}
+void OnFlatPresent(ID3D11Device*, ID3D11DeviceContext*, IDXGISwapChain*, ID3D11Texture2D*) {}
+void OnMockHmdPresent(ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, ID3D11Texture2D*, bool, bool) {}
+void GetMockHmdPose(float& outYawRad, float& outPitchRad, float outPosOffset[3]) {
+    outYawRad = 0.0f;
+    outPitchRad = 0.0f;
+    if (outPosOffset) {
+        outPosOffset[0] = 0.0f;
+        outPosOffset[1] = 0.0f;
+        outPosOffset[2] = 0.0f;
+    }
+}
+
+} // namespace VRAutotest
+
+#else
+
 #include "tmvs_bridge.h"
 #include "vr_rtx.h"
 #include "vr_config.h"
@@ -237,7 +264,7 @@ BOOL WINAPI Hooked_SetWindowPos(HWND hwnd, HWND hWndInsertAfter, int X, int Y, i
 }
 
 void __cdecl Hooked_AlListenerf(int param, float value) {
-    if (param == kAlGainParam) {
+    if (!g_muteStop.load(std::memory_order_acquire) && param == kAlGainParam) {
         value = 0.0f;
     }
     if (g_origAlListenerf) {
@@ -286,50 +313,70 @@ void TryHookAndMuteOpenAL() {
     }
 }
 
-void MuteOwnCoreAudioSessions(PFN_CoCreateInstance pfnCoCreateInstance) {
+void SetSessionMuteOnDevice(IMMDevice* pDev, DWORD myPid, bool mute) {
+    if (!pDev) return;
+    IAudioSessionManager2* pMgr = nullptr;
+    if (SUCCEEDED(pDev->Activate(kIidIAudioSessionManager2, CLSCTX_ALL, nullptr,
+                                 reinterpret_cast<void**>(&pMgr))) && pMgr) {
+        IAudioSessionEnumerator* pSessions = nullptr;
+        if (SUCCEEDED(pMgr->GetSessionEnumerator(&pSessions)) && pSessions) {
+            int count = 0;
+            if (SUCCEEDED(pSessions->GetCount(&count))) {
+                for (int i = 0; i < count; ++i) {
+                    IAudioSessionControl* pCtrl = nullptr;
+                    if (SUCCEEDED(pSessions->GetSession(i, &pCtrl)) && pCtrl) {
+                        IAudioSessionControl2* pCtrl2 = nullptr;
+                        if (SUCCEEDED(pCtrl->QueryInterface(kIidIAudioSessionControl2,
+                                                            reinterpret_cast<void**>(&pCtrl2))) && pCtrl2) {
+                            DWORD sessPid = 0;
+                            if (SUCCEEDED(pCtrl2->GetProcessId(&sessPid)) && sessPid == myPid) {
+                                ISimpleAudioVolume* pVol = nullptr;
+                                if (SUCCEEDED(pCtrl->QueryInterface(kIidISimpleAudioVolume,
+                                                                    reinterpret_cast<void**>(&pVol))) && pVol) {
+                                    pVol->SetMute(mute ? TRUE : FALSE, nullptr);
+                                    pVol->SetMasterVolume(mute ? 0.0f : 1.0f, nullptr);
+                                    pVol->Release();
+                                }
+                            }
+                            pCtrl2->Release();
+                        }
+                        pCtrl->Release();
+                    }
+                }
+            }
+            pSessions->Release();
+        }
+        pMgr->Release();
+    }
+}
+
+void MuteOwnCoreAudioSessions(PFN_CoCreateInstance pfnCoCreateInstance, bool mute) {
     if (!pfnCoCreateInstance) return;
     IMMDeviceEnumerator* pEnum = nullptr;
     if (FAILED(pfnCoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL,
                                    kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&pEnum))) || !pEnum) {
         return;
     }
-    IMMDevice* pDev = nullptr;
-    if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDev)) && pDev) {
-        IAudioSessionManager2* pMgr = nullptr;
-        if (SUCCEEDED(pDev->Activate(kIidIAudioSessionManager2, CLSCTX_ALL, nullptr,
-                                     reinterpret_cast<void**>(&pMgr))) && pMgr) {
-            IAudioSessionEnumerator* pSessions = nullptr;
-            if (SUCCEEDED(pMgr->GetSessionEnumerator(&pSessions)) && pSessions) {
-                int count = 0;
-                if (SUCCEEDED(pSessions->GetCount(&count))) {
-                    const DWORD myPid = GetCurrentProcessId();
-                    for (int i = 0; i < count; ++i) {
-                        IAudioSessionControl* pCtrl = nullptr;
-                        if (SUCCEEDED(pSessions->GetSession(i, &pCtrl)) && pCtrl) {
-                            IAudioSessionControl2* pCtrl2 = nullptr;
-                            if (SUCCEEDED(pCtrl->QueryInterface(kIidIAudioSessionControl2,
-                                                                reinterpret_cast<void**>(&pCtrl2))) && pCtrl2) {
-                                DWORD sessPid = 0;
-                                if (SUCCEEDED(pCtrl2->GetProcessId(&sessPid)) && sessPid == myPid) {
-                                    ISimpleAudioVolume* pVol = nullptr;
-                                    if (SUCCEEDED(pCtrl->QueryInterface(kIidISimpleAudioVolume,
-                                                                        reinterpret_cast<void**>(&pVol))) && pVol) {
-                                        pVol->SetMute(TRUE, nullptr);
-                                        pVol->SetMasterVolume(0.0f, nullptr);
-                                        pVol->Release();
-                                    }
-                                }
-                                pCtrl2->Release();
-                            }
-                            pCtrl->Release();
-                        }
-                    }
+    const DWORD myPid = GetCurrentProcessId();
+    IMMDeviceCollection* pCol = nullptr;
+    if (SUCCEEDED(pEnum->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pCol)) && pCol) {
+        UINT devCount = 0;
+        if (SUCCEEDED(pCol->GetCount(&devCount))) {
+            for (UINT d = 0; d < devCount; ++d) {
+                IMMDevice* pDev = nullptr;
+                if (SUCCEEDED(pCol->Item(d, &pDev)) && pDev) {
+                    SetSessionMuteOnDevice(pDev, myPid, mute);
+                    pDev->Release();
                 }
-                pSessions->Release();
             }
-            pMgr->Release();
         }
-        pDev->Release();
+        pCol->Release();
+    } else {
+        IMMDevice* pDev = nullptr;
+        if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDev)) && pDev) {
+            SetSessionMuteOnDevice(pDev, myPid, mute);
+            pDev->Release();
+        }
     }
     pEnum->Release();
 }
@@ -348,9 +395,14 @@ DWORD WINAPI AutotestAudioMuteThread(LPVOID) {
     while (!g_muteStop.load(std::memory_order_acquire)) {
         TryHookAndMuteOpenAL();
         if (pCoCreate && (SUCCEEDED(hrCo) || hrCo == S_FALSE)) {
-            MuteOwnCoreAudioSessions(pCoCreate);
+            MuteOwnCoreAudioSessions(pCoCreate, true);
         }
         Sleep(50);
+    }
+
+    // Restore persisted Windows Core Audio session mute/volume before exit
+    if (pCoCreate && (SUCCEEDED(hrCo) || hrCo == S_FALSE)) {
+        MuteOwnCoreAudioSessions(pCoCreate, false);
     }
 
     if (pCoUninit && (hrCo == S_OK || hrCo == S_FALSE)) {
@@ -721,6 +773,18 @@ const ShotSpec kPitchFlickerShots[] = {
     { "pf_05_dbg_shadow",       3, 150.0f, 0.35f, 1.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 4, 15, false, 0.0f, -10.0f, 2, 3, 1.11f, 1.18f, 0.36f, 0.16f, 1, -0.06f, 0.55f },
 };
 
+const ShotSpec kPhotorealShots[] = {
+    { "pr_01_day_dxr_photoreal.png",   1, 150.0f, 0.28f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 0, 50, true,  0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_02_day_dxr_split_ab.png",    1, 150.0f, 0.28f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 1, 20, false, 0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_03_day_dxr_dbg_refl.png",    1, 150.0f, 0.28f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 2, 20, false, 0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_04_day_dxr_dbg_gi.png",      1, 150.0f, 0.28f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 3, 20, false, 0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_05_day_dxr_dbg_shadow.png",  1, 150.0f, 0.28f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 4, 20, false, 0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_06_sunset_dxr_photoreal.png",1, 230.0f, 0.35f, 0.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 0, 30, true,  0.0f, 0.0f, 1, 3, 1.06f, 1.08f, 0.26f, 0.10f, 2,  0.14f, 0.28f },
+    { "pr_07_bh_dxr_cinematic.png",    3, 150.0f, 0.35f, 1.0f, 0.0f, false, 2, 2, 1.0f, 1.0f, 1.0f, 96.0f, 0, 35, true,  0.0f, 0.0f, 2, 3, 1.11f, 1.18f, 0.36f, 0.16f, 2, -0.06f, 0.55f },
+    { "pr_08_day_vox_photoreal.png",   1, 150.0f, 0.28f, 0.0f, 0.0f, false, 1, 2, 1.0f, 1.0f, 1.0f, 96.0f, 0, 35, true,  0.0f, 0.0f, 1, 3, 1.04f, 1.05f, 0.22f, 0.06f, 2,  0.04f, 0.15f },
+    { "pr_09_day_rtx_off.png",         1, 150.0f, 0.28f, 0.0f, 0.0f, false, 0, 0, 0.0f, 0.0f, 0.0f, 96.0f, 0, 25, false, 0.0f, 0.0f, 0, 1, 1.04f, 1.05f, 0.22f, 0.06f, 0,  0.04f, 0.15f },
+};
+
 void ApplyShotSpec(const ShotSpec& spec) {
     TMVSBridge::ApplyAutotestLook(spec.skyMode, spec.skyRotDeg, spec.fogDensity,
                                   spec.bhMoon, spec.headlights, spec.keepStaleAurora,
@@ -753,6 +817,12 @@ void FinishAutotest(const char* reason) {
     if (g_exiting.exchange(true)) return;
     LOG("AUTOTEST_COMPLETE reason=%s", reason ? reason : "done");
     g_muteStop.store(true, std::memory_order_release);
+    if (g_muteThread) {
+        if (WaitForSingleObject(g_muteThread, 600) == WAIT_OBJECT_0) {
+            CloseHandle(g_muteThread);
+            g_muteThread = nullptr;
+        }
+    }
     ReleaseCaptureTextures();
     ExitProcess(0);
 }
@@ -925,6 +995,9 @@ void OnFlatPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGISwapChain*,
     } else if (g_scenario == "moving_car") {
         shots = kMovingCarShots;
         shotCount = static_cast<int>(sizeof(kMovingCarShots) / sizeof(kMovingCarShots[0]));
+    } else if (g_scenario == "photoreal") {
+        shots = kPhotorealShots;
+        shotCount = static_cast<int>(sizeof(kPhotorealShots) / sizeof(kPhotorealShots[0]));
     }
 
     bool fx = false, cam = false, dep = false, car = false;
@@ -1106,3 +1179,5 @@ void OnMockHmdPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 }
 
 } // namespace VRAutotest
+
+#endif // TM2VR_NO_AUTOTEST
